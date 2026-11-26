@@ -16,6 +16,24 @@ logger = logging.getLogger(__name__)
 BRIGHT_DATA_URL = "https://api.brightdata.com/request"
 
 
+_MAX_LOGGED_BODY_CHARS = 500
+
+
+def _describe_response(response: httpx.Response) -> str:
+    """Status, ``x-brd-*`` error headers and a body excerpt, for a log line.
+
+    Bright Data explains a failed request in those headers and in the body.
+    Request headers are not included, so the API key stays out of the log.
+    """
+    error_headers = {
+        name: value
+        for name, value in response.headers.items()
+        if name.lower().startswith("x-brd-")
+    }
+    excerpt = response.text[:_MAX_LOGGED_BODY_CHARS]
+    return f"status={response.status_code} headers={error_headers} body={excerpt!r}"
+
+
 def _to_fetch_result(url: str, response: httpx.Response) -> FetchResult:
     """Map a ``format=json`` response ``{status_code, headers, body}``.
 
@@ -28,7 +46,12 @@ def _to_fetch_result(url: str, response: httpx.Response) -> FetchResult:
         target_status = int(payload["status_code"])
         body = str(payload.get("body") or "")
     except (httpx.HTTPStatusError, ValueError, KeyError, TypeError) as error:
-        logger.warning("Bright Data failed for %s: %r", url, error)
+        logger.warning(
+            "Bright Data failed for %s: %r; %s",
+            url,
+            error,
+            _describe_response(response),
+        )
         return failure(url, FetchStatus.UNAVAILABLE)
     if target_status >= 400:
         return failure(url, FetchStatus.HTTP_ERROR, target_status)

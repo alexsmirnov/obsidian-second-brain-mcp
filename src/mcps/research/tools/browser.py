@@ -465,6 +465,10 @@ class _Attempt:
     lost: bool = False
 
 
+class _RenderTimeoutError(Exception):
+    """A render ran past its hard limit and was cancelled."""
+
+
 class BrowserFetch:
     """Render pages in the tabs of a pool of named sessions.
 
@@ -528,6 +532,10 @@ class BrowserFetch:
             outcome, final_type = await self._render(
                 attempt.lease.crawler, url, session_id
             )
+            if isinstance(outcome, _RenderTimeoutError):
+                # One slow page says nothing about the connection: only its tab
+                # is reset (the crawler is dropped if that fails too).
+                return failure(url, FetchStatus.TIMEOUT)
             attempt.lost = _is_connection_lost(attempt.lease.crawler, outcome)
             if not attempt.lost:
                 return _to_fetch_result(url, cast(CrawlResult, outcome), final_type)
@@ -542,23 +550,33 @@ class BrowserFetch:
         """Render ``url``; return the outcome and the final response's media type."""
         self._navigation.clear(session_id)
         outcome: CrawlResult | Exception
+        render_limit = asyncio.timeout(self._settings.render_timeout_seconds)
         try:
-            outcome = await self._arun(crawler, url, session_id)
+            async with render_limit:
+                outcome = await self._arun(crawler, url, session_id)
         except Exception as error:
-            logger.warning("Browser render failed for %s: %r", url, error)
-            outcome = error
+            if render_limit.expired():
+                logger.warning(
+                    "Browser render timed out after %.0f s for %s",
+                    self._settings.render_timeout_seconds,
+                    url,
+                )
+                outcome = _RenderTimeoutError()
+            else:
+                logger.warning("Browser render failed for %s: %r", url, error)
+                outcome = error
         finally:
             final_type = self._navigation.take(session_id)
         return outcome, final_type
 
-    @staticmethod
     async def _arun(
-        crawler: AsyncWebCrawler, url: str, session_id: str
+        self, crawler: AsyncWebCrawler, url: str, session_id: str
     ) -> CrawlResult:
         crawler_config = CrawlerRunConfig(
             session_id=session_id,
             cache_mode=CacheMode.BYPASS,
             wait_until="domcontentloaded",
+            page_timeout=int(self._settings.page_timeout_seconds * 1000),
             simulate_user=False,  # Add user simulation
             magic=False,  # Enable magic mode
             # Give cloudflare a moment to render the DOM elements, it waits 5 second
@@ -612,6 +630,22 @@ async def _open_connection(connection: CrawlerConnection, cdp_url: str) -> bool:
     return True
 
 
+async def _open_connection_when_ready(
+    connection: CrawlerConnection, settings: BrowserSettings
+) -> bool:
+    """Try to open ``connection`` until it works or the startup attempts run out.
+
+    The browser container can still be starting when the server boots, so a
+    first failure does not mean the browser is missing.
+    """
+    for attempt in range(settings.startup_attempts):
+        if attempt:
+            await asyncio.sleep(settings.startup_delay_seconds)
+        if await _open_connection(connection, settings.cdp_url):
+            return True
+    return False
+
+
 @asynccontextmanager
 async def create_browser_fetch(
     config: ServerConfig,
@@ -619,9 +653,10 @@ async def create_browser_fetch(
     """Yield a browser fetcher on one persistent crawler, or ``None``.
 
     Yields ``None`` when ``config.browser.cdp_url`` is unset, the crawler
-    cannot connect to it, or crawl4ai lacks an internal the fetcher needs. On
-    exit it waits for pending tab cleanups, then closes the crawler. An
-    exception from the body propagates, and a failing close is only logged.
+    cannot connect to it within the startup attempts, or crawl4ai lacks an
+    internal the fetcher needs. On exit it waits for pending tab cleanups, then
+    closes the crawler. An exception from the body propagates, and a failing
+    close is only logged.
     """
     cdp_url = config.browser.cdp_url
     if not cdp_url:
@@ -634,7 +669,7 @@ async def create_browser_fetch(
         settings,
         lambda crawler: _install_navigation_hook(crawler, navigation),
     )
-    if not await _open_connection(connection, cdp_url):
+    if not await _open_connection_when_ready(connection, settings):
         yield None
         return
     fetch = BrowserFetch(

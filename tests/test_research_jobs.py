@@ -42,7 +42,10 @@ async def make_jobs(clock):
     created: list[ResearchJobs] = []
 
     def _make(
-        fake: FakeResearcher, *, names: list[str] | None = None
+        fake: FakeResearcher,
+        *,
+        names: list[str] | None = None,
+        timeout: timedelta = timedelta(hours=1),
     ) -> tuple[ResearchJobs, InMemoryJobStore]:
         store = InMemoryJobStore(ttl=timedelta(hours=1), now=clock.now)
         kwargs = {"make_name": iter(names).__next__} if names else {}
@@ -50,6 +53,7 @@ async def make_jobs(clock):
             fake,
             store,
             wait=timedelta(seconds=0.2),
+            timeout=timeout,
             poll_interval=timedelta(seconds=0.01),
             now=clock.now,
             **kwargs,
@@ -140,6 +144,19 @@ async def test_status_wait_forwards_only_new_progress(make_jobs):
     assert first.status == JobStatus.RUNNING
     assert second.status == JobStatus.COMPLETED
     assert recorder.calls == [("b", 2.0, None)]
+
+
+async def test_job_that_never_finishes_fails_with_timeout_error(make_jobs):
+    fake = FakeResearcher()  # never released: the research is stuck
+    jobs, _ = make_jobs(fake, timeout=timedelta(seconds=0.05))
+    job_id = await jobs.start("q")
+
+    response = await jobs.wait(job_id, from_start=True)
+
+    assert response.status == JobStatus.FAILED
+    assert response.error is not None
+    assert "timed out" in response.error.lower()
+    assert fake.cancelled
 
 
 async def test_research_error_marks_failed(make_jobs):

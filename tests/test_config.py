@@ -122,6 +122,17 @@ ENV_FIELDS = [
     ("RESEARCH_JOB_TTL_SECONDS", "research.job_ttl_seconds", "60", 60.0, 3600.0, {}),
 ]
 
+# Tuning values: the env var must be read, but their defaults are free to change,
+# so no test pins them. (env name, attribute path, sample env value, parsed value)
+TUNABLE_ENV_FIELDS = [
+    ("BROWSER_STARTUP_ATTEMPTS", "browser.startup_attempts", "4", 4),
+    ("BROWSER_STARTUP_DELAY_SECONDS", "browser.startup_delay_seconds", "0.25", 0.25),
+    ("BROWSER_PAGE_TIMEOUT_SECONDS", "browser.page_timeout_seconds", "12.5", 12.5),
+    ("BROWSER_RENDER_TIMEOUT_SECONDS", "browser.render_timeout_seconds", "33", 33.0),
+    ("ROUTER_REQUEST_TIMEOUT_SECONDS", "router.request_timeout_seconds", "45", 45.0),
+    ("RESEARCH_JOB_TIMEOUT_SECONDS", "research.job_timeout_seconds", "600", 600.0),
+]
+
 
 @pytest.fixture
 def config_warnings(caplog):
@@ -135,6 +146,12 @@ def config_warnings(caplog):
 
 
 class TestEnvFields:
+    @pytest.mark.parametrize(("name", "path", "sample", "expected"), TUNABLE_ENV_FIELDS)
+    def test_tunable_env_var_is_read(self, monkeypatch, name, path, sample, expected):
+        monkeypatch.setenv(name, sample)
+
+        assert attrgetter(path)(create_config()) == expected
+
     @pytest.mark.parametrize(
         ("name", "path", "sample", "expected", "default", "extra"), ENV_FIELDS
     )
@@ -271,6 +288,12 @@ class TestInvalidValues:
         [
             ("BROWSER_POOL_SIZE", "0"),
             ("BROWSER_RECONNECT_ATTEMPTS", "0"),
+            ("BROWSER_STARTUP_ATTEMPTS", "0"),
+            ("BROWSER_STARTUP_DELAY_SECONDS", "-1"),
+            ("BROWSER_PAGE_TIMEOUT_SECONDS", "0"),
+            ("BROWSER_RENDER_TIMEOUT_SECONDS", "0"),
+            ("ROUTER_REQUEST_TIMEOUT_SECONDS", "0"),
+            ("RESEARCH_JOB_TIMEOUT_SECONDS", "0"),
             ("BROWSER_RECONNECT_DELAY_SECONDS", "-1"),
             ("BROWSER_CONNECT_TIMEOUT_SECONDS", "0"),
             ("BROWSER_FETCH_RETRIES", "-1"),

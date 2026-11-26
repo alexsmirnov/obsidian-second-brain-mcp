@@ -1,8 +1,10 @@
 """Contract tests for the router-backed model factory and structured invocation."""
 
+import asyncio
 from typing import Any, cast
 
 import httpx
+import openai
 import pytest
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models import BaseChatModel
@@ -354,3 +356,62 @@ class TestInvokeStructuredWithRaw:
             )
 
         assert len(model.calls) == 1
+
+
+@pytest.fixture
+async def silent_router_url():
+    """Base URL of a loopback server that accepts connections and never answers.
+
+    That is what a dropped network looks like to a client: the connection
+    stays open and no byte comes back.
+    """
+
+    async def hold_open(reader: asyncio.StreamReader, _writer: Any) -> None:
+        while await reader.read(65536):
+            pass
+
+    server = await asyncio.start_server(hold_open, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    yield f"http://127.0.0.1:{port}/v1"
+    server.close()
+    await server.wait_closed()
+
+
+# The router client must give up on its own: a call that waits forever holds a
+# research job in "running" for good. The shared client gets a long timeout,
+# like in production, to show that the model's own limit is what applies.
+SHARED_CLIENT_TIMEOUT = 600.0
+TEST_REQUEST_TIMEOUT = 0.3
+HANG_GUARD = 30.0
+
+
+class TestRequestTimeout:
+    async def test_chat_call_to_unresponsive_router_fails_instead_of_hanging(
+        self, silent_router_url
+    ):
+        router = RouterSettings(
+            api_base=silent_router_url,
+            api_key="sk-test",
+            request_timeout_seconds=TEST_REQUEST_TIMEOUT,
+        )
+        async with httpx.AsyncClient(timeout=SHARED_CLIENT_TIMEOUT) as client:
+            model = create_chat_model("gpt-5-mini", router, client, max_retries=0)
+
+            async with asyncio.timeout(HANG_GUARD):
+                with pytest.raises(openai.APITimeoutError):
+                    await model.ainvoke("hi")
+
+    async def test_embeddings_call_to_unresponsive_router_fails_instead_of_hanging(
+        self, silent_router_url
+    ):
+        router = RouterSettings(
+            api_base=silent_router_url,
+            api_key="sk-test",
+            request_timeout_seconds=TEST_REQUEST_TIMEOUT,
+        )
+        async with httpx.AsyncClient(timeout=SHARED_CLIENT_TIMEOUT) as client:
+            embeddings = create_embeddings_model("embed", 8, router, client)
+
+            async with asyncio.timeout(HANG_GUARD):
+                with pytest.raises(openai.APITimeoutError):
+                    await embeddings.aembed_query("hi")

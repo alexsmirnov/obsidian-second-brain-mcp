@@ -112,6 +112,9 @@ def create_chat_model(
             Ollama models get it as ``num_predict``.
         **kwargs: Passed unchanged to the client constructor.
     """
+    # The clients do not take the timeout of ``http_client``: without their own,
+    # a router that stops answering would hold the call forever.
+    kwargs.setdefault("timeout", router.request_timeout_seconds)
     if model_name.startswith("gemini-"):
         _ignore("context_window", context_window, model_name)
         # The Google client counts total attempts, so one more than retries.
@@ -173,6 +176,7 @@ def create_embeddings_model(
         api_key=SecretStr(router.api_key),
         http_async_client=http_client,
         check_embedding_ctx_length=False,
+        timeout=router.request_timeout_seconds,
     )
 
 

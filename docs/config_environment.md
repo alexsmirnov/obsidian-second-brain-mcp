@@ -17,7 +17,7 @@ Environment variables, configuration options, and server settings for the MCPS M
 | `browser` | `BrowserSettings` [src/mcps/config.py:181](../src/mcps/config.py#L181) | `BROWSER_*` |
 | `scraper` | `ScraperSettings` [src/mcps/config.py:203](../src/mcps/config.py#L203) | `SCRAPER_PROVIDER`, `SCRAPE_DO_TOKEN`, `BRIGHT_DATA_*` |
 | `fetch` | `FetchSettings` [src/mcps/config.py:227](../src/mcps/config.py#L227) | `DECISION_MODEL`, `FETCH_RESTRICTED_DOMAINS` |
-| `research` | `ResearchSettings` [src/mcps/config.py:260](../src/mcps/config.py#L260) | `RESEARCH_FAST_MODEL`, `RESEARCH_INFER_MODEL`, `RESEARCH_WAIT_SECONDS`, `RESEARCH_JOB_TTL_SECONDS` |
+| `research` | `ResearchSettings` [src/mcps/config.py:260](../src/mcps/config.py#L260) | `RESEARCH_FAST_MODEL`, `RESEARCH_INFER_MODEL`, `RESEARCH_WAIT_SECONDS`, `RESEARCH_JOB_TIMEOUT_SECONDS`, `RESEARCH_JOB_TTL_SECONDS` |
 | `research_limits` | `ResearchLimits` [src/mcps/config.py:245](../src/mcps/config.py#L245) | `RESEARCH_ROUND_START_BUDGET`, `RESEARCH_MAX_*` |
 
 An empty environment variable selects the default value. The server reads only the variable names that this page lists, so a variable such as `PROVIDER` or `VAULT_DIR` has no effect. A group or `ServerConfig` rejects an unknown argument, so a misspelled field name fails at once. The list `ENV_GROUPS` [src/mcps/config.py:276](../src/mcps/config.py#L276) names every group class.
@@ -43,6 +43,13 @@ Authentication token for the model router.
 **Attribute**: `router.api_key`
 **Format**: Router token string
 **Used by**: [src/mcps/research/config.py](../src/mcps/research/config.py), [src/mcps/rag/vault.py](../src/mcps/rag/vault.py)
+
+#### `ROUTER_REQUEST_TIMEOUT_SECONDS` #env
+Time limit for one model request (chat or embeddings), in seconds. The model clients ignore the timeout of the shared HTTP client, so without this limit a router that stops answering (for example after a network loss) would hold the call forever. After a timeout the client retries the request, so one call can take up to three times this limit. Reasoning models can answer slowly: do not set it too low.
+**Attribute**: `router.request_timeout_seconds`
+**Type**: float, greater than 0
+**Default**: `120.0`
+**Used by**: [src/mcps/common/ai_models.py](../src/mcps/common/ai_models.py)
 
 ### API Keys
 
@@ -201,7 +208,7 @@ Google Custom Search Engine ID. Web research needs it when `GOOGLE_API_KEY` is s
 `fetch(url, query)` returns a `FetchResult` (see [Packages & Modules](packages_modules.md)). Routing: restricted domains return status `RESTRICTED` without I/O. GitHub and arXiv use specialized fetchers (no fallback). URLs with a registered binary extension (`.pdf` today) use the httpx extractor. All other URLs render in the CDP browser via crawl4ai. If the browser reports a registered binary type, such as a PDF at a URL without `.pdf`, the fetch retries the URL once with the httpx extractor. The formats are listed in `extractors.py`, and a new format needs one new entry there. The retry does not share browser cookies. Sources reach the filter natively: HTML is rendered once to Markdown, Markdown keeps its source structure, and other textual types (including raw PDF text) stay plain. A nonblank query selects source passages and resolves web links absolutely. It uses local BM25L by default, or per-fragment router decision scores when `DECISION_MODEL` is set. Selection units are windows that target 300 characters with no overlap for BM25L, and 5,000 characters with a 1,500-character overlap for decision scores. Each cut moves up to a tenth of the window size to the nearest H1-H6 heading or the line after a blank line. BM25L blends each window score with its neighbors (weight 0.2) and keeps matching windows that score at least 0.075 of the best window on the page. A window holds the exact source slice, so blank lines stay in place. Local selection ranks matching windows by score and keeps the best ones that fit the 15,000-char output budget, in source order. When matching windows are dropped, the result ends with `[Content truncated]`. A blank query keeps the prepared whole document without any model call. The result is truncated to 15,000 chars at a safe Markdown/word boundary. When the browser or PDF result is 401/403/429, empty, timeout, or browser-unavailable, the configured `SCRAPER_PROVIDER` is used. If the provider is unavailable, the original result is kept.
 
 #### `BROWSER_CDP_URL` #env
-CDP endpoint of a running browser (for example `ws://127.0.0.1:9222`). It must be unauthenticated. The browser runs outside the server (Obscura service in docker compose). If the variable is unset or the browser is unreachable at startup, only the `web_research` tool is disabled.
+CDP endpoint of a running browser (for example `ws://127.0.0.1:9222`). It must be unauthenticated. The browser runs outside the server (Obscura service in docker compose). If the variable is unset or the browser stays unreachable through the startup attempts (`BROWSER_STARTUP_ATTEMPTS`), only the `web_research` tool is disabled.
 **Attribute**: `browser.cdp_url`
 **Default**: `""`
 **Used by**: [src/mcps/research/tools/browser.py](../src/mcps/research/tools/browser.py)
@@ -225,6 +232,34 @@ Pause before each reconnect attempt, in seconds.
 **Attribute**: `browser.reconnect_delay_seconds`
 **Type**: float, 0 or more
 **Default**: `2.0`
+**Used by**: [src/mcps/research/tools/browser.py](../src/mcps/research/tools/browser.py)
+
+#### `BROWSER_STARTUP_ATTEMPTS` #env
+Number of times the server tries to reach the browser at startup before it disables `web_research`. The browser container can still be starting when the server boots, so one failed try does not mean the browser is missing.
+**Attribute**: `browser.startup_attempts`
+**Type**: int, 1 or more
+**Default**: `10`
+**Used by**: [src/mcps/research/tools/browser.py](../src/mcps/research/tools/browser.py)
+
+#### `BROWSER_STARTUP_DELAY_SECONDS` #env
+Pause between startup attempts, in seconds. The server does not pause after the last attempt.
+**Attribute**: `browser.startup_delay_seconds`
+**Type**: float, 0 or more
+**Default**: `2.0`
+**Used by**: [src/mcps/research/tools/browser.py](../src/mcps/research/tools/browser.py)
+
+#### `BROWSER_PAGE_TIMEOUT_SECONDS` #env
+Time limit for loading one page, in seconds. The server passes it to crawl4ai as `page_timeout`. Keep it above the browser's own navigation budget (`OBSCURA_NAV_TIMEOUT_MS`), so the browser reports its failure first.
+**Attribute**: `browser.page_timeout_seconds`
+**Type**: float, greater than 0
+**Default**: `25.0`
+**Used by**: [src/mcps/research/tools/browser.py](../src/mcps/research/tools/browser.py)
+
+#### `BROWSER_RENDER_TIMEOUT_SECONDS` #env
+Hard limit for one whole render, in seconds. A render that runs longer is cancelled and the fetch returns a timeout, so a browser that stops answering cannot hold a fetch forever. Only the tab of that render is reset. The server keeps the shared connection unless the tab cannot be reset. Keep it above `BROWSER_PAGE_TIMEOUT_SECONDS`.
+**Attribute**: `browser.render_timeout_seconds`
+**Type**: float, greater than 0
+**Default**: `45.0`
 **Used by**: [src/mcps/research/tools/browser.py](../src/mcps/research/tools/browser.py)
 
 #### `BROWSER_CONNECT_TIMEOUT_SECONDS` #env
@@ -254,6 +289,13 @@ How long `web_research` and `web_research_status` wait for a research job before
 **Type**: float, greater than 0
 **Default**: `25.0`
 **Used by**: [src/mcps/research/lifespan.py](../src/mcps/research/lifespan.py)
+
+#### `RESEARCH_JOB_TIMEOUT_SECONDS` #env
+Time limit for one research job, in seconds. A job that runs longer is cancelled and ends as `failed` with a timeout error, so a stuck job never stays `running`. Keep it above `RESEARCH_ROUND_START_BUDGET`, so the last round can finish.
+**Attribute**: `research.job_timeout_seconds`
+**Type**: float, greater than 0
+**Default**: `900.0`
+**Used by**: [src/mcps/research/jobs.py](../src/mcps/research/jobs.py), [src/mcps/research/lifespan.py](../src/mcps/research/lifespan.py)
 
 #### `RESEARCH_JOB_TTL_SECONDS` #env
 How long a finished research job stays readable after its last update.

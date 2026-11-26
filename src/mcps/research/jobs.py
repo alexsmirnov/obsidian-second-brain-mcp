@@ -180,6 +180,7 @@ class ResearchJobs:
         store: JobStore,
         *,
         wait: timedelta,
+        timeout: timedelta,
         poll_interval: timedelta = timedelta(seconds=0.5),
         make_name: Callable[[], str] = random_job_name,
         now: Callable[[], datetime] = _utcnow,
@@ -188,6 +189,7 @@ class ResearchJobs:
         self._researcher = researcher
         self._store = store
         self._wait = wait
+        self._timeout = timeout
         self._poll_interval = poll_interval
         self._make_name = make_name
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -217,12 +219,22 @@ class ResearchJobs:
             await self._store.update_progress(job_id, message)
 
         logger.info("Research job %s started", job_id)
+        deadline = asyncio.timeout(self._timeout.total_seconds())
         try:
-            result = await self._researcher(query, progress=report)
+            async with deadline:
+                result = await self._researcher(query, progress=report)
         except asyncio.CancelledError:
             await self._store.fail(job_id, "Research was cancelled")
             logger.info("Research job %s cancelled", job_id)
             raise
+        except TimeoutError as error:
+            if not deadline.expired():
+                logger.exception("Research job %s failed", job_id)
+                await self._store.fail(job_id, f"{type(error).__name__}: {error}")
+                return
+            seconds = self._timeout.total_seconds()
+            logger.error("Research job %s timed out after %.0f s", job_id, seconds)
+            await self._store.fail(job_id, f"Research timed out after {seconds:.0f} s")
         except Exception as error:
             logger.exception("Research job %s failed", job_id)
             await self._store.fail(job_id, f"{type(error).__name__}: {error}")

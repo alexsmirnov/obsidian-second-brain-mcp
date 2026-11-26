@@ -2,13 +2,31 @@
 #
 # The two services share one network namespace: Obscura binds CDP on
 # 127.0.0.1:9222 and the MCP container reaches it over loopback, so CDP is
-# never exposed outside the host. The MCP port is published on the browser
-# service because of `network_mode: service:browser`.
+# never exposed outside the host. Obscura accepts only a loopback Host header
+# without a token, and crawl4ai cannot send headers on a CDP connection, so a
+# network hop to the browser is not an option.
+#
+# The `netns` service owns the namespace. It only sleeps, so it never restarts
+# on its own. `browser` and `server` join it, so either one can restart (for
+# example after an OOM kill) without leaving the other in a stale namespace.
+# Ports are published on `netns` for the same reason.
 name: vault-mcp
 services:
+  netns:
+    image: registry.k8s.io/pause:3.10
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+
   browser:
     image: h4ckf0r0day/obscura:0.2.7
-    command: ["serve", "--stealth", "--allow-private-network","--quiet"]
+    network_mode: "service:netns"
+    depends_on:
+      netns:
+        condition: service_started
+        # Restarts this service when compose restarts the namespace owner.
+        restart: true
+    command: ["serve", "--stealth", "--allow-private-network"]
     environment:
       - RUST_MIN_STACK=16777216
       # Obscura time budgets in milliseconds: stalled tabs fail fast instead of
@@ -16,15 +34,12 @@ services:
       - OBSCURA_NAV_TIMEOUT_MS=${OBSCURA_NAV_TIMEOUT_MS:-15000}
       - OBSCURA_SCRIPT_DEADLINE_MS=${OBSCURA_SCRIPT_DEADLINE_MS:-8000}
       - OBSCURA_MODULE_BUDGET_MS=${OBSCURA_MODULE_BUDGET_MS:-1500}
-      - OBSCURA_CDP_COMMAND_TIMEOUT_MS=${OBSCURA_CDP_COMMAND_TIMEOUT_MS:-20000}
+      - OBSCURA_CDP_COMMAND_TIMEOUT_MS=${OBSCURA_CDP_COMMAND_TIMEOUT_MS:-30000}
     # Hard memory ceiling without swap: a leaking browser is OOM-killed and
     # restarted clean by the restart policy. /dev/shm counts toward the ceiling.
-    mem_limit: ${BROWSER_MEMORY_LIMIT:-1g}
-    memswap_limit: ${BROWSER_MEMORY_LIMIT:-1g}
-    shm_size: ${BROWSER_SHM_SIZE:-256m}
-    ports:
-      # - "127.0.0.1:9222:9222"
-      - "127.0.0.1:8000:8000"
+    mem_limit: ${BROWSER_MEMORY_LIMIT:-2g}
+    memswap_limit: ${BROWSER_MEMORY_LIMIT:-2g}
+    shm_size: ${BROWSER_SHM_SIZE:-512m}
     restart: unless-stopped
     # healthcheck:
     #   test: ["CMD", "/obscura", "fetch", "http://localhost:9222/json/version", "--allow-private-network", "--dump", "original"]
@@ -35,19 +50,19 @@ services:
 
   server:
     build: .
-    network_mode: "service:browser"
+    network_mode: "service:netns"
     depends_on:
+      netns:
+        condition: service_started
+        restart: true
       browser:
         condition: service_started
-        # Restarts this service when compose restarts the browser. A restart by
-        # the Docker daemon (for example after an OOM kill) leaves this service
-        # in a stale network namespace: run `docker compose restart server`.
-        restart: true
     env_file:
       - path: .env
         required: true
     environment:
       BROWSER_CDP_URL: "ws://127.0.0.1:9222/devtools/browser"
+      CRAWL4AI_NO_CLOUD_NOTICE: "1"
     volumes:
       - "${HOST_VAULT}:/vault"
     healthcheck:

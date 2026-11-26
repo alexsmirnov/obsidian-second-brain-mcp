@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import logging
 import math
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -316,6 +317,7 @@ def _script_crawlers(monkeypatch, *items: Any) -> None:
 
 def _browser_config(**overrides: Any) -> ServerConfig:
     overrides.setdefault("reconnect_delay_seconds", 0)
+    overrides.setdefault("startup_attempts", 1)
     return ServerConfig(browser=BrowserSettings(cdp_url="ws://cdp", **overrides))
 
 
@@ -920,6 +922,50 @@ async def test_browser_fetch_uses_session_and_bypasses_cache(monkeypatch):
     assert config.wait_until == "domcontentloaded"
 
 
+async def test_browser_fetch_passes_configured_page_timeout_to_crawl4ai(monkeypatch):
+    crawler = _ok_crawler()
+    chosen_seconds = 7.5  # chosen by the test; crawl4ai takes milliseconds
+
+    async with _open_browser(
+        monkeypatch, crawler, page_timeout_seconds=chosen_seconds
+    ) as fetch:
+        await fetch(TARGET)
+
+    (config,) = crawler.configs
+    assert config.page_timeout == pytest.approx(chosen_seconds * 1000)
+
+
+HANG_GUARD_SECONDS = 10.0
+
+
+async def test_browser_render_that_never_returns_times_out_and_frees_its_tab(
+    monkeypatch,
+):
+    crawler = _ok_crawler(arun_gate=asyncio.Event())  # the render never finishes
+
+    async with _open_browser(
+        monkeypatch, crawler, pool_size=1, render_timeout_seconds=0.05
+    ) as fetch:
+        async with asyncio.timeout(HANG_GUARD_SECONDS):
+            first = await fetch(TARGET)
+            second = await fetch(TARGET)  # blocks forever if the tab was not freed
+
+    assert (first.status, second.status) == (FetchStatus.TIMEOUT, FetchStatus.TIMEOUT)
+
+
+async def test_browser_render_timeout_keeps_the_shared_crawler(monkeypatch):
+    crawler = _ok_crawler(arun_gate=asyncio.Event())
+
+    async with _open_browser(
+        monkeypatch, crawler, render_timeout_seconds=0.05
+    ) as fetch:
+        async with asyncio.timeout(HANG_GUARD_SECONDS):
+            await fetch(TARGET)
+
+    # One slow page must not tear down the connection other fetches share.
+    assert len(FakeAsyncWebCrawler.constructed) == 1
+
+
 def test_new_crawler_shares_cdp_connection_without_cleanup(monkeypatch):
     captured: dict[str, Any] = {}
 
@@ -1470,6 +1516,39 @@ async def test_bright_data_posts_zone_request_for_html(
     }
     assert outcome(result) == (FetchStatus.OK, None)
     assert (result.url, result.content) == (TARGET, "<h1>Article</h1>")
+
+
+async def test_bright_data_error_log_explains_the_provider_failure(
+    httpx_mock: HTTPXMock, client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+):
+    httpx_mock.add_response(
+        status_code=500,
+        text="domain requires verification",
+        headers={"x-brd-err-code": "client_10100", "x-brd-err-msg": "kyc needed"},
+    )
+    fetch = BrightDataFetch("secret-key", "unlocker", http_client=client)
+
+    with caplog.at_level(logging.WARNING, logger="mcps.research.tools.bright_data"):
+        await fetch(TARGET)
+
+    logged = caplog.text
+    assert "domain requires verification" in logged
+    assert "client_10100" in logged
+    assert "kyc needed" in logged
+    assert "secret-key" not in logged
+
+
+async def test_bright_data_error_log_truncates_a_huge_response_body(
+    httpx_mock: HTTPXMock, client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+):
+    httpx_mock.add_response(status_code=500, text="x" * 100_000)
+    fetch = BrightDataFetch("key", "unlocker", http_client=client)
+
+    with caplog.at_level(logging.WARNING, logger="mcps.research.tools.bright_data"):
+        await fetch(TARGET)
+
+    assert "x" * 100_000 not in caplog.text
+    assert "x" in caplog.text
 
 
 @pytest.mark.parametrize(

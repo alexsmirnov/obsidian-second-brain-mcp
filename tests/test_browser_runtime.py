@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
+import pytest
 from fastmcp import Client
 
 from mcps.config import BrowserSettings, ServerConfig, create_config
@@ -72,6 +73,96 @@ def _install_crawler(monkeypatch, *, reachable: set[str]) -> None:
 def _crawled() -> list[FakeAsyncWebCrawler]:
     """Crawlers that actually fetched a URL."""
     return [crawler for crawler in FakeAsyncWebCrawler.started if crawler.urls]
+
+
+CDP_URL = "ws://remote:9222"
+
+
+@pytest.fixture(autouse=True)
+def _single_startup_attempt(monkeypatch):
+    """Keep tests with an unreachable browser from waiting out the startup retries."""
+    monkeypatch.setenv("BROWSER_STARTUP_ATTEMPTS", "1")
+
+
+def _startup_config(*, attempts: int, delay: float = 0.5) -> ServerConfig:
+    return ServerConfig(
+        browser=BrowserSettings(
+            cdp_url=CDP_URL, startup_attempts=attempts, startup_delay_seconds=delay
+        )
+    )
+
+
+def _fake_clock(monkeypatch, *, endpoint_up_after_pauses: int | None) -> list[float]:
+    """Replace the sleep of the browser module; return the pauses it was asked for.
+
+    The endpoint becomes reachable once ``endpoint_up_after_pauses`` pauses
+    have elapsed (never when ``None``), like a browser that finishes starting.
+    """
+    pauses: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        pauses.append(seconds)
+        if len(pauses) == endpoint_up_after_pauses:
+            FakeAsyncWebCrawler.reachable.add(CDP_URL)
+
+    monkeypatch.setattr("mcps.research.tools.browser.asyncio.sleep", sleep)
+    return pauses
+
+
+async def test_browser_available_when_endpoint_comes_up_during_startup_wait(
+    monkeypatch,
+):
+    _install_crawler(monkeypatch, reachable=set())
+    _fake_clock(monkeypatch, endpoint_up_after_pauses=2)
+
+    async with create_browser_fetch(_startup_config(attempts=5)) as browser:
+        assert browser is not None
+
+
+async def test_no_browser_when_endpoint_stays_unreachable_through_startup_wait(
+    monkeypatch,
+):
+    _install_crawler(monkeypatch, reachable=set())
+    _fake_clock(monkeypatch, endpoint_up_after_pauses=None)
+
+    async with create_browser_fetch(_startup_config(attempts=3)) as browser:
+        assert browser is None
+
+    assert len(FakeAsyncWebCrawler.started) == 3
+
+
+async def test_startup_wait_stops_at_first_successful_connection(monkeypatch):
+    _install_crawler(monkeypatch, reachable={CDP_URL})
+    pauses = _fake_clock(monkeypatch, endpoint_up_after_pauses=None)
+
+    async with create_browser_fetch(_startup_config(attempts=5)) as browser:
+        assert browser is not None
+
+    assert (len(FakeAsyncWebCrawler.started), pauses) == (1, [])
+
+
+async def test_startup_wait_pauses_between_attempts_but_not_after_the_last(
+    monkeypatch,
+):
+    _install_crawler(monkeypatch, reachable=set())
+    pauses = _fake_clock(monkeypatch, endpoint_up_after_pauses=None)
+
+    async with create_browser_fetch(_startup_config(attempts=4, delay=0.5)):
+        pass
+
+    assert pauses == [0.5, 0.5, 0.5]
+
+
+async def test_no_startup_wait_when_endpoint_unset(monkeypatch):
+    _install_crawler(monkeypatch, reachable=set())
+    pauses = _fake_clock(monkeypatch, endpoint_up_after_pauses=None)
+
+    async with create_browser_fetch(
+        ServerConfig(browser=BrowserSettings(cdp_url=""))
+    ) as browser:
+        assert browser is None
+
+    assert pauses == []
 
 
 class FakeServer:

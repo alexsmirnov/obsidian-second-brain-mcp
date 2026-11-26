@@ -42,6 +42,7 @@ def build_research_lifespan(config: ServerConfig) -> Lifespan:
                         ttl=timedelta(seconds=config.research.job_ttl_seconds)
                     ),
                     wait=timedelta(seconds=config.research.wait_seconds),
+                    timeout=timedelta(seconds=config.research.job_timeout_seconds),
                 )
                 try:
                     yield {

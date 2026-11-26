@@ -207,14 +207,15 @@ docker build -t mcps:local .
 docker run --rm --env-file .env -e VAULT=/vault -v <host-vault-path>:/vault -p 8000:8000 mcps:local
 ```
 
-**Compose** [docker-compose.yaml](../docker-compose.yaml) runs an Obscura `browser` container and the `mcps` container in one shared network namespace (`network_mode: "service:browser"`):
+**Compose** [docker-compose.yaml](../docker-compose.yaml) runs three services in one shared network namespace: `netns` (a `pause` container that only owns the namespace), `browser` (Obscura) and `server` (`mcps`). `browser` and `server` use `network_mode: "service:netns"`:
 - Obscura serves CDP on `127.0.0.1:9222`; `mcps` reaches it over loopback via `BROWSER_CDP_URL=ws://127.0.0.1:9222`, so CDP is never exposed to the host network (no CDP auth is used; a remote `BROWSER_CDP_URL` must be unauthenticated).
-- The MCP port is published as `127.0.0.1:8000:8000` on the `browser` service because of the shared namespace.
+- Obscura accepts only a loopback `Host` header unless a token is set, and crawl4ai cannot send headers on a CDP connection. For that reason the services share a namespace and do not connect over a network hop.
+- The MCP port is published as `127.0.0.1:8000:8000` on the `netns` service because of the shared namespace.
 - The browser healthcheck runs `/obscura fetch http://localhost:9222/json/version` every 15 seconds. `mcps` starts only after the browser is healthy (`depends_on: condition: service_healthy`).
 - The browser container has a memory limit of 1 GB with no swap (`BROWSER_MEMORY_LIMIT`) and 256 MB of shared memory (`BROWSER_SHM_SIZE`). If the browser leaks memory, Docker stops it and the restart policy `unless-stopped` starts a clean one.
 - Obscura time budgets come from `OBSCURA_NAV_TIMEOUT_MS`, `OBSCURA_SCRIPT_DEADLINE_MS`, `OBSCURA_MODULE_BUDGET_MS`, and `OBSCURA_CDP_COMMAND_TIMEOUT_MS`. With these budgets, stalled tabs fail fast.
-- The `depends_on` entry for the browser has `restart: true`. If Compose restarts the browser, Compose restarts `mcps` too. This option needs Docker Compose 2.17 or later.
-- If the Docker daemon restarts the browser, for example after an out-of-memory stop, `mcps` stays in the old network namespace and cannot reach the new browser. Run `docker compose restart server` to fix this.
+- `netns` never restarts on its own, so the browser and `mcps` can each restart without leaving the other in a stale namespace. This matters after an out-of-memory stop of the browser: the new browser joins the same namespace and `mcps` reconnects over loopback.
+- The `depends_on` entries for `netns` have `restart: true`. If Compose restarts `netns`, Compose restarts both services too. This option needs Docker Compose 2.17 or later.
 - The setting `FETCH_CONCURRENCY` no longer exists, and `mcps` ignores it. Use `BROWSER_POOL_SIZE`.
 - `.env` is optional; `VAULT` is empty by default (no vault tools). If the browser is unreachable at startup, only `web_research` is disabled.
 - Run: `docker compose up -d --build`.

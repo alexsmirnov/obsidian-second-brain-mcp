@@ -76,6 +76,9 @@ class RouterSettings(_EnvGroup):
     # Used instead of ``api_base`` when running inside a Docker container.
     docker_api_base: str = ""
     api_key: str = ""
+    # Time limit for one model request (chat or embeddings). Without it, a
+    # router that stops answering holds the call, and the research job, forever.
+    request_timeout_seconds: float = Field(default=120.0, gt=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -187,11 +190,21 @@ class BrowserSettings(_EnvGroup):
     # web_research.
     cdp_url: str = ""
     # Named tabs reused across fetches; also the cap on parallel renders.
-    pool_size: int = Field(default=8, ge=1)
+    pool_size: int = Field(default=4, ge=1)
     # Attempts to start a replacement crawler after the connection is lost.
     reconnect_attempts: int = Field(default=5, ge=1)
     # Pause before each reconnect attempt.
     reconnect_delay_seconds: float = Field(default=2.0, ge=0)
+    # Attempts to reach the CDP endpoint at startup before web_research is
+    # disabled; the browser container may still be starting.
+    startup_attempts: int = Field(default=10, ge=1)
+    # Pause between startup attempts.
+    startup_delay_seconds: float = Field(default=2.0, ge=0)
+    # Time limit for loading one page (crawl4ai ``page_timeout``). Keep it above
+    # the browser's own navigation budget so the browser reports its failure first.
+    page_timeout_seconds: float = Field(default=25.0, gt=0)
+    # Hard limit for one whole render. Keep it above ``page_timeout_seconds``.
+    render_timeout_seconds: float = Field(default=45.0, gt=0)
     # Time limit for connecting one crawler to the CDP endpoint.
     connect_timeout_seconds: float = Field(default=30.0, gt=0)
     # Extra tries of a fetch whose browser connection was lost.
@@ -271,6 +284,9 @@ class ResearchSettings(_EnvGroup):
     # web_research waits this long for a job before returning its name; keep it
     # below the MCP client timeout (30 s by default).
     wait_seconds: float = Field(default=25.0, gt=0)
+    # A job still running after this long fails. Keep it above the round start
+    # budget, so the last round can finish.
+    job_timeout_seconds: float = Field(default=900.0, gt=0)
     # Finished research jobs are dropped this long after their last update.
     job_ttl_seconds: float = Field(default=3600.0, gt=0)
 
