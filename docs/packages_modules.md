@@ -66,9 +66,9 @@ Agentic search with query rewriting and search parameter estimation.
 **Used by**: (currently unused)
 
 ### [src/mcps/rag/reranking.py](../src/mcps/rag/reranking.py) #module
-Provider-neutral async LangChain reranking using structured output.
-**Uses**: common.ai_models, interfaces, pydantic, langchain_core
-**Used by**: search
+Reranks vault chunks with a relevance selector. `SelectorReranker` renders each chunk as a `Candidate` and maps the selected positions back to chunks. `RERANK_INSTRUCTIONS` holds the vault-specific selection guidance. If the selector fails, `SelectionError` reaches `search`, which returns the vector results in score order.
+**Uses**: common.selection, interfaces
+**Used by**: search, vault
 
 ### [src/mcps/rag/llm_reranker.py](../src/mcps/rag/llm_reranker.py) #module
 LanceDB reranker that fuses LLM relevance ratings with embedding cosine similarity.
@@ -190,7 +190,16 @@ The one place that creates and calls LLM clients. Research and RAG do not build 
 - `invoke_structured(model, schema, messages, attempts=..., label=...)` asks a chat model for a Pydantic object. If the reply cannot be parsed, it calls the model again with the failed reply and the error, up to `attempts` times, then raises `StructuredOutputError`. Other errors are raised at once. Extra keyword arguments go to `with_structured_output` (for example `strict=True` or `method="json_schema"`). `invoke_structured_with_raw` does the same and also returns the raw model message; it sets `include_raw` itself, so callers must not pass it.
 - `strip_thinking` and `tokens_for_chars` are small helpers for local models.
 **Uses**: config, httpx, langchain_core, langchain_openai, langchain_google_genai, pydantic
-**Used by**: research.research_config, research.deep_research, rag.vault, rag.reranking
+**Used by**: research.research_config, research.deep_research, rag.vault, common.selection
+
+### [src/mcps/common/selection/](../src/mcps/common/selection/__init__.py) #package
+Chooses the records that are relevant to a query. Vault reranking and research page triage both use it. Each tool creates its own selector with its own model and instructions.
+- `IRelevanceSelector.select(query, candidates, limit)` returns positions in `candidates`, most relevant first. For non-empty input it returns at least one position or raises `SelectionError`. It never returns an empty selection. The caller decides what to do after a failure.
+- `LlmSelector(model, instructions=..., label=...)` shows each candidate under a short ID such as `kabo`. Models miscount positions, so IDs have no digits. The reply schema accepts only the offered IDs and rejects an empty list. A rejected reply goes through `invoke_structured`, which asks the model again with the error. After the last attempt, `LlmSelector` raises `SelectionError`. It also wraps model errors in `SelectionError`.
+- `make_aliases(count)` creates the IDs. They are distinct and the same on every call.
+To add another selector, such as a decision model or a cross-encoder, implement `IRelevanceSelector`. Callers do not change.
+**Uses**: common.ai_models, langchain_core, pydantic
+**Used by**: rag.reranking, rag.vault, research.deep_research
 
 ### [src/mcps/common/decisions/](../src/mcps/common/decisions/__init__.py) #package
 Typed decision calls to the router's TypeSafe System One endpoint, `POST /v1/systemone`. `DecisionClient(http_client, router_url=..., router_key=..., model=...)` borrows an `httpx.AsyncClient` and exposes `async decide(state, questions) -> DecisionResponse`. It makes one request, has no retries and no concurrency control; callers such as `DecisionRanker` decide how to fan out. Every failure (transport, non-2xx status, malformed or unsupported response) raises `DecisionError`, and logs never include the response body or the key. `decision_endpoint` accepts a router URL with or without the `/v1` suffix.
@@ -247,6 +256,7 @@ Entry Point (server.main)
 │           ├── search
 │           ├── embeddings
 │           ├── reranking
+│           │   └── common.selection
 │           ├── llm_reranker
 │           ├── proxy_reranker
 │           └── summarization

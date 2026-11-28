@@ -15,6 +15,7 @@ import httpx
 from lancedb.rerankers import Reranker, RRFReranker
 
 from mcps.common.ai_models import create_chat_model, create_embeddings_model
+from mcps.common.selection import LlmSelector
 from mcps.config import ServerConfig
 from mcps.rag.embeddings import LangChainEmbeddingService
 from mcps.rag.llm_reranker import LlmReranker
@@ -56,7 +57,7 @@ from .note_paths import (
     to_note_path,
     to_source_path,
 )
-from .reranking import LangChainReranker
+from .reranking import RERANK_INSTRUCTIONS, SelectorReranker
 from .search import (
     HypotheticalDocumentGenerator,
     SemanticSearchEngine,
@@ -188,7 +189,11 @@ def _create_search_engine(
         limit=config.search.limit,
         min_score=config.search.min_score,
         hypothetical_document_generator=HypotheticalDocumentGenerator(search_model),
-        reranker=LangChainReranker(search_model),
+        reranker=SelectorReranker(
+            LlmSelector(
+                search_model, instructions=RERANK_INSTRUCTIONS, label="rerank"
+            )
+        ),
     )
 
 

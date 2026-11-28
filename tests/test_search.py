@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
+import pytest
+
+from mcps.common.selection import LlmSelector, SelectionError, make_aliases
 from mcps.rag.interfaces import Chunk, Link, SearchQuery, SearchScope
+from mcps.rag.reranking import RERANK_INSTRUCTIONS, SelectorReranker
 from mcps.rag.search import SemanticSearchEngine
+from tests.selection_fakes import UNUSABLE_REPLIES, ScriptedChatModel
 
 
 def make_chunk(
@@ -162,11 +166,11 @@ async def test_search_successful_rerank_returns_reranked_chunks() -> None:
     assert result == [second, first]
 
 
-async def test_search_rerank_failure_returns_filtered_vector_results() -> None:
+async def test_search_rerank_selection_error_returns_filtered_vector_results() -> None:
     high = make_chunk("high", relevance_score=0.8)
     low = make_chunk("low", relevance_score=0.2)
     reranker = AsyncMock()
-    reranker.rerank = AsyncMock(side_effect=RuntimeError("boom"))
+    reranker.rerank = AsyncMock(side_effect=SelectionError("no usable selection"))
     engine = SemanticSearchEngine(
         make_vector_store([high, low]),
         reranker=reranker,
@@ -177,6 +181,66 @@ async def test_search_rerank_failure_returns_filtered_vector_results() -> None:
     result = await engine.search(SearchQuery(text="query", tags=[]))
 
     assert result == [high]
+
+
+async def test_search_rerank_unexpected_error_propagates() -> None:
+    reranker = AsyncMock()
+    reranker.rerank = AsyncMock(side_effect=RuntimeError("bug"))
+    engine = SemanticSearchEngine(
+        make_vector_store([make_chunk("doc", relevance_score=0.8)]),
+        reranker=reranker,
+        neighbor_offset=0,
+    )
+
+    with pytest.raises(RuntimeError, match="bug"):
+        await engine.search(SearchQuery(text="query", tags=[]))
+
+
+@pytest.mark.parametrize("unusable", UNUSABLE_REPLIES, ids=repr)
+async def test_search_unusable_model_selection_returns_vector_results_in_score_order(
+    unusable: dict,
+) -> None:
+    chunks = [
+        make_chunk(f"doc{index}", relevance_score=0.9 - index / 10)
+        for index in range(3)
+    ]
+    model = ScriptedChatModel([unusable], repeat_last=True)
+    selector = LlmSelector(
+        model.as_chat_model(),
+        instructions=RERANK_INSTRUCTIONS,
+        label="rerank",
+        attempts=2,
+    )
+    engine = SemanticSearchEngine(
+        make_vector_store(chunks),
+        reranker=SelectorReranker(selector),
+        neighbor_offset=0,
+    )
+
+    result = await engine.search(SearchQuery(text="query", tags=[]))
+
+    assert result == chunks
+    assert len(model.calls) == 2
+
+
+async def test_search_model_selection_keeps_only_selected_chunks_in_model_order() -> (
+    None
+):
+    chunks = [make_chunk(f"doc{index}", relevance_score=0.9) for index in range(3)]
+    first, _, third = make_aliases(3)
+    model = ScriptedChatModel([{"ids": [third, first]}])
+    selector = LlmSelector(
+        model.as_chat_model(), instructions=RERANK_INSTRUCTIONS, label="rerank"
+    )
+    engine = SemanticSearchEngine(
+        make_vector_store(chunks),
+        reranker=SelectorReranker(selector),
+        neighbor_offset=0,
+    )
+
+    result = await engine.search(SearchQuery(text="query", tags=[]))
+
+    assert result == [chunks[2], chunks[0]]
 
 
 async def test_search_reranker_receives_only_min_score_filtered_candidates() -> None:

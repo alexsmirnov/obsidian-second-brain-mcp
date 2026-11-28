@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import time
 from collections.abc import Callable, Iterator
@@ -23,6 +24,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.types import Command, Send
 from pydantic import BaseModel, SecretStr, ValidationError
 
+from mcps.common.selection import make_aliases
 from mcps.config import (
     BrowserSettings,
     ResearchLimits,
@@ -32,7 +34,6 @@ from mcps.config import (
     create_config,
 )
 from mcps.research.agent import create_researcher
-from mcps.research.research_config import ResearchConfig, build_research_config
 from mcps.research.deep_research import (
     _FINALIZE_PROMPT,
     FinalAnswer,
@@ -40,12 +41,13 @@ from mcps.research.deep_research import (
     ResearchAgent,
     ResearchPlan,
     SearchRun,
-    SelectedPages,
 )
+from mcps.research.research_config import ResearchConfig, build_research_config
 from mcps.research.tools import SearchResult
 from mcps.research.tools.models import FetchResult, FetchStatus
 from mcps.server import create_server
 from tests.research_fakes import fake_crawler_strategy
+from tests.selection_fakes import UNUSABLE_REPLIES
 
 # ---------------------------------------------------------------------------
 # Fakes and helpers
@@ -96,8 +98,35 @@ def _as_handler(value: Any) -> Callable[[list[Any]], Any]:
     return lambda _messages: value
 
 
+_SELECTION = "selection"
+"""Handler and call key for the relevance selector's per-call reply schema."""
+
+
+def _candidate_aliases(messages: list[Any]) -> list[str]:
+    """IDs the selector offered, in candidate order."""
+    return re.findall(r'<candidate id="([^"]+)">', str(messages[-1].content))
+
+
+def _pick(*positions: int) -> Callable[[list[Any]], dict[str, list[str]]]:
+    """Selection reply choosing the offered candidates at ``positions``."""
+
+    def reply(messages: list[Any]) -> dict[str, list[str]]:
+        aliases = _candidate_aliases(messages)
+        return {"ids": [aliases[position] for position in positions]}
+
+    return reply
+
+
+def _pick_all(messages: list[Any]) -> dict[str, list[str]]:
+    return {"ids": _candidate_aliases(messages)}
+
+
 class _StructuredModel:
-    """Fake chat model serving structured-output handlers and recording calls."""
+    """Fake chat model serving structured-output handlers and recording calls.
+
+    A selection handler returns the raw reply, which is validated against the
+    schema the selector asked for, so empty or unknown IDs fail like a real reply.
+    """
 
     def __init__(self, handlers: dict[Any, Any], plain: str = "") -> None:
         self.handlers = {schema: _as_handler(h) for schema, h in handlers.items()}
@@ -112,9 +141,13 @@ class _StructuredModel:
     def with_structured_output(
         self, schema: Any, *, include_raw: bool = False, **_kwargs: Any
     ) -> Any:
+        is_selection = "ids" in getattr(schema, "model_fields", {})
+        key = _SELECTION if is_selection else schema
+
         async def ainvoke(messages: list[Any]) -> Any:
-            self.calls.append((schema, messages))
-            parsed = self.handlers[schema](messages)
+            self.calls.append((key, messages))
+            reply = self.handlers[key](messages)
+            parsed = schema.model_validate(reply) if is_selection else reply
             if include_raw:
                 return {"raw": AIMessage(parsed.model_dump_json()), "parsed": parsed}
             return parsed
@@ -161,7 +194,7 @@ def _make_agent(
     fast = _StructuredModel(
         {
             ResearchPlan: plan or ResearchPlan(search_queries=["q"], fetch_query="k"),
-            SelectedPages: select or SelectedPages(candidates=[]),
+            _SELECTION: _pick_all if select is None else select,
         }
     )
     small = _StructuredModel(
@@ -393,6 +426,11 @@ class TestWebFetch:
 class TestFinalizeAnswer:
     """finalize_answer asks the model once over the whole conversation."""
 
+    def test_finalize_prompt_names_every_json_key_of_the_answer_schema(self):
+        assert all(
+            f'"{name}"' in _FINALIZE_PROMPT for name in FinalAnswer.model_fields
+        )
+
     async def test_model_receives_history_then_finalize_prompt_only(self):
         agent, _, small, _ = _make_agent(
             answer=FinalAnswer(answer="X.", explanation="P [https://a.example]")
@@ -526,7 +564,7 @@ class TestSelectUrls:
     async def test_select_urls_puts_links_first_dedupes_and_sends_to_web_fetch(self):
         agent, fast, _, _ = _make_agent(
             limits=ResearchLimits(max_pages_per_round=3),
-            select=SelectedPages(candidates=[2, 0, 0, 99, -1]),
+            select=_pick(2, 0, 0),
         )
         state = _state(
             fetch_query="qubit routing",
@@ -581,14 +619,14 @@ class TestSelectUrls:
             ),
         ]
         text = str(fast.calls[-1][1][-1].content)
-        assert "[0]" in text
+        assert f'<candidate id="{make_aliases(1)[0]}">' in text
         assert "https://c.example/bad" in text
 
     async def test_all_candidates_reach_triage_before_fetch_budget_applies(self):
         early = [_sr(f"https://early-{i}.example") for i in range(32)]
         agent, fast, _, _ = _make_agent(
             limits=ResearchLimits(max_pages_per_round=3),
-            select=SelectedPages(candidates=[32, 0, 1]),
+            select=_pick(32, 0, 1),
         )
         state = _state(
             search_queries=["q1", "q2"],
@@ -611,8 +649,9 @@ class TestSelectUrls:
         expected_candidates = [f"https://early-{i}.example" for i in range(32)] + [
             "https://late.example"
         ]
-        for index, url in enumerate(expected_candidates):
-            assert text.count(f"[{index}] {url}\n") == 1
+        aliases = make_aliases(len(expected_candidates))
+        for alias, url in zip(aliases, expected_candidates, strict=True):
+            assert text.count(f'<candidate id="{alias}">\n{url}\n') == 1
         assert "early-0.example#section" not in text
         assert "direct.example" not in text
         assert _sent_urls(out) == [
@@ -632,7 +671,7 @@ class TestSelectUrls:
     async def test_triage_receives_gap_only_when_meaningful(
         self, knowledge_gap: str, expected: str | None
     ):
-        agent, fast, _, _ = _make_agent(select=SelectedPages(candidates=[0]))
+        agent, fast, _, _ = _make_agent(select=_pick(0))
         state = _state(
             knowledge_gap=knowledge_gap,
             search_queries=["q"],
@@ -647,9 +686,7 @@ class TestSelectUrls:
         else:
             assert expected in text.strip()
 
-    async def test_select_urls_skips_model_without_candidates_and_survives_triage_error(
-        self,
-    ):
+    async def test_select_urls_skips_model_without_candidates(self):
         agent, fast, _, _ = _make_agent()
 
         out = await agent.select_urls(
@@ -661,11 +698,13 @@ class TestSelectUrls:
         assert isinstance(out, Command)
         assert _sent_urls(out) == ["https://x.example"]
 
-        def boom(_messages: list[Any]) -> SelectedPages:
+    async def test_triage_model_error_falls_back_to_random_candidates(self):
+        def boom(_messages: list[Any]) -> dict[str, list[str]]:
             raise RuntimeError("triage failed")
 
-        error_agent, _, _, _ = _make_agent(select=boom)
-        error_out = await error_agent.select_urls(
+        agent, _, _, _ = _make_agent(select=boom)
+
+        out = await agent.select_urls(
             _state(
                 pending_links=["https://x.example"],
                 search_queries=["q"],
@@ -676,13 +715,13 @@ class TestSelectUrls:
             {},
         )
 
-        assert isinstance(error_out, Command)
-        assert _sent_urls(error_out) == ["https://x.example"]
+        assert isinstance(out, Command)
+        assert _sent_urls(out) == ["https://x.example", "https://candidate.example"]
 
     async def test_select_urls_skips_triage_when_links_fill_budget(self):
         agent, fast, _, _ = _make_agent(
             limits=ResearchLimits(max_pages_per_round=1),
-            select=SelectedPages(candidates=[0]),
+            select=_pick(0),
         )
         state = _state(
             pending_links=["https://link.example"],
@@ -704,16 +743,18 @@ class TestSelectUrls:
             (5, [], 2, 2),
         ],
     )
-    async def test_empty_triage_falls_back_to_random_candidates_within_budget(
+    @pytest.mark.parametrize("unusable", UNUSABLE_REPLIES, ids=repr)
+    async def test_unusable_triage_falls_back_to_random_candidates_within_budget(
         self,
         max_pages: int,
         links: list[str],
         candidates: int,
         expected_count: int,
+        unusable: dict[str, Any],
     ):
-        agent, _, _, _ = _make_agent(
+        agent, fast, _, _ = _make_agent(
             limits=ResearchLimits(max_pages_per_round=max_pages),
-            select=SelectedPages(candidates=[]),
+            select=unusable,
         )
         urls = [f"https://c{i}.example/page" for i in range(candidates)]
         state = _state(
@@ -730,9 +771,10 @@ class TestSelectUrls:
         assert len(fallback) == expected_count
         assert len(set(fallback)) == expected_count
         assert set(fallback) <= set(urls)
+        assert len(fast.calls) == agent.limits.max_parse_attempts
 
     async def test_non_empty_triage_choice_is_not_replaced_by_fallback(self):
-        agent, _, _, _ = _make_agent(select=SelectedPages(candidates=[1]))
+        agent, _, _, _ = _make_agent(select=_pick(1))
         state = _state(
             search_queries=["q"],
             searches=[
@@ -750,7 +792,6 @@ class TestSelectUrls:
     async def test_restricted_domains_are_removed_before_triage_and_fallback(self):
         agent, fast, _, _ = _make_agent(
             limits=ResearchLimits(max_pages_per_round=10),
-            select=SelectedPages(candidates=[]),
             restricted_domains=("blocked.example",),
         )
         state = _state(
@@ -795,7 +836,7 @@ class TestSelectUrls:
         assert out.goto == "reflection"
 
     async def test_select_urls_routes_to_reflection_when_no_urls_selected(self):
-        agent, _, _, _ = _make_agent(select=SelectedPages(candidates=[]))
+        agent, _, _, _ = _make_agent()
         state = _state(
             pending_links=[],
             search_queries=["q"],
@@ -1051,12 +1092,6 @@ async def _unused_fetch(url: str, query: str | None = None, /) -> FetchResult:
 class TestParseErrorRecovery:
     """Invalid structured output is re-prompted with the error, then recovered."""
 
-    def test_selected_pages_accepts_bare_index_list(self):
-        parsed = SelectedPages.model_validate_json("[0, 2, 19]")
-
-        assert parsed == SelectedPages(candidates=[0, 2, 19])
-        assert SelectedPages.model_validate_json('{"indices": [1]}').candidates == [1]
-
     async def test_reflection_reprompts_with_parse_error(self):
         agent, _, small, _ = _make_agent()
         small.handlers[Reflection] = _fail_then(
@@ -1081,9 +1116,9 @@ class TestParseErrorRecovery:
 
     async def test_triage_reprompt_includes_parse_error(self):
         agent, fast, _, _ = _make_agent()
-        fast.handlers[SelectedPages] = _fail_then(
-            lambda: SelectedPages.model_validate_json('{"indices": ["x"]}'),
-            SelectedPages(candidates=[0]),
+        fast.handlers[_SELECTION] = _fail_then(
+            lambda: {"ids": ["x"]},
+            {"ids": [make_aliases(1)[0]]},
             failures=1,
         )
         state = _state(
@@ -1095,9 +1130,9 @@ class TestParseErrorRecovery:
         out = await agent.select_urls(state, {})
 
         assert _sent_urls(out) == ["https://a.example"]
-        first, second = _schema_calls(fast, SelectedPages)
+        first, second = _schema_calls(fast, _SELECTION)
         assert second[:-1] == first
-        assert "indices.0" in str(second[-1].content)
+        assert "ids.0" in str(second[-1].content)
 
     async def test_reflection_reprompt_uses_raw_reply_of_parsing_error(self):
         agent, _, small, _ = _make_agent()
@@ -1226,7 +1261,7 @@ class TestParseErrorRecovery:
         agent, _, small, _ = _make_agent(
             {url_one: _fetched("PAGE-ONE"), url_two: _fetched("PAGE-TWO")},
             plan=ResearchPlan(search_queries=["q"], fetch_query="k"),
-            select=SelectedPages(candidates=[0]),
+            select=_pick(0),
             search_by_query=lambda query: results[query],
             answer=answer,
         )
@@ -1334,7 +1369,7 @@ class TestGraphRound:
             fetch_results={"https://a.example": _fetched(_PAGE)},
             search_results=[_sr("https://a.example")],
             plan=ResearchPlan(search_queries=["q"], fetch_query="k"),
-            select=SelectedPages(candidates=[0]),
+            select=_pick(0),
             reflect=Reflection(is_sufficient=True),
             answer=FinalAnswer(
                 answer="A.", explanation="B.", sources=["https://a.example"]
@@ -1368,7 +1403,7 @@ class TestGraphRound:
                 "https://c.example": _fetched("page-two"),
             },
             plan=ResearchPlan(search_queries=["q1"], fetch_query="k1"),
-            select=SelectedPages(candidates=[0]),
+            select=_pick(0),
             reflect=reflections,
             answer=FinalAnswer(answer="A."),
             search_by_query=searches.__getitem__,
@@ -1394,7 +1429,6 @@ class TestGraphRound:
         agent, _, small, fetch_calls = _make_agent(
             search_results=[],
             plan=ResearchPlan(search_queries=["q"], fetch_query="k"),
-            select=SelectedPages(candidates=[]),
             reflect=Reflection(is_sufficient=False),
             answer=FinalAnswer(answer="none", explanation="Not found:\n- q"),
         )
@@ -1419,7 +1453,7 @@ class TestDebugTrace:
                 _sr("https://skipped.example"),
             ],
             plan=ResearchPlan(search_queries=["q"], fetch_query="k"),
-            select=SelectedPages(candidates=[0]),
+            select=_pick(0),
             reflect=Reflection(is_sufficient=True, knowledge_gap="gap-marker"),
             answer=FinalAnswer(answer="A.", sources=["https://picked.example"]),
         )

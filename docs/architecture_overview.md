@@ -135,9 +135,11 @@ The RAG pipeline in [src/mcps/rag/vault.py:252-556](../src/mcps/rag/vault.py#L25
 
 #### Reranking Strategies
 
-**LangChainReranker** [src/mcps/rag/reranking.py](../src/mcps/rag/reranking.py):
-- Async LLM-based relevance scoring with categories (PERFECT, GOOD, SOME, BAD, NONE)
-- Uses provider-neutral `BaseChatModel`
+**SelectorReranker** [src/mcps/rag/reranking.py](../src/mcps/rag/reranking.py):
+- Keeps the chunks that a relevance selector picks, most relevant first
+- Uses `LlmSelector` from [src/mcps/common/selection/](../src/mcps/common/selection/__init__.py), which asks a `BaseChatModel` to choose by short textual IDs
+- Research page triage uses the same selector interface
+- On `SelectionError`, search returns the vector results in score order
 
 **ProxyReranker** [src/mcps/rag/proxy_reranker.py](../src/mcps/rag/proxy_reranker.py):
 - OpenAI-compatible `/v1/rerank` endpoint wrapper with RRF fallback

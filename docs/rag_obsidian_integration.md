@@ -288,7 +288,7 @@ Factory boundary: [vault.py:73-93](../src/mcps/rag/vault.py#L73-L93)
 | **RRFReranker** | LanceDB reciprocal-rank fusion for vector and full-text results | Default when no reranker model is configured |
 | **ProxyReranker** | HTTP `/v1/rerank` call to the model router with RRF fallback | `rag_reranker_model` is set |
 | **LlmReranker** | Fuses LLM relevance ratings with embedding cosine similarity | `rag_reranker_embedding_model` and optionally `rag_reranker_infer_model` are set |
-| **LangChainReranker** | Async post-retrieval relevance scoring through `BaseChatModel` | `rag_infer_model` is set |
+| **SelectorReranker** | Post-retrieval selection of relevant chunks through `LlmSelector`. If the selection fails, search keeps the vector results | `rag_infer_model` is set |
 
 ## Vault Orchestrator #module
 

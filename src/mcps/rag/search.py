@@ -8,6 +8,8 @@ import re
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from mcps.common.selection import SelectionError
+
 from .interfaces import (
     Chunk,
     ISearchEngine,
@@ -135,9 +137,10 @@ class SemanticSearchEngine(ISearchEngine):
                 relevant_chunks = await self.reranker.rerank(
                     query.text, relevant_chunks
                 )
-            except Exception:
-                logger.exception(
-                    "Search result reranking failed; returning vector results"
+            except SelectionError as error:
+                logger.warning(
+                    "Search result reranking failed; returning vector results: %s",
+                    error,
                 )
         if self.neighbor_offset > 0:
             relevant_chunks = await self._merge_with_neighbors(relevant_chunks)

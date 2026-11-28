@@ -73,14 +73,33 @@ Tests for chunk data models and validation.
 - Metadata handling
 - Serialization and deserialization
 
-### [tests/test_langchain_reranker.py](../tests/test_langchain_reranker.py)
-Tests for provider-neutral async LangChain reranking.
+### [tests/test_relevance_selector.py](../tests/test_relevance_selector.py)
+Contract tests for the shared relevance selection component, with a scripted chat model.
 
 **Coverage**:
-- LLM-based relevance scoring
-- Relevance category classification (PERFECT, GOOD, SOME, BAD, NONE)
-- Empty result handling
-- Invalid score handling
+- Positions in model order, without duplicates, cut to the limit
+- Empty and unknown model replies that cause a new model call
+- `SelectionError` after all attempts fail, and for model errors
+- Alias generation
+
+### [tests/test_selector_reranker.py](../tests/test_selector_reranker.py)
+Tests for `SelectorReranker` with a real `LlmSelector` and a scripted chat model.
+
+**Coverage**:
+- Chunk rendering and mapping of positions back to chunks
+- `SelectionError` instead of an empty result
+
+### [tests/test_relevance_selector_integration.py](../tests/test_relevance_selector_integration.py)
+Live tests of relevance selection against the model router. The tests read `ROUTER_*` and the model names from `.env`, and skip if the router is not set. They use the models in `RAG_INFER_MODEL` and `RESEARCH_FAST_MODEL`. Pytest deselects them by default. To run them, use `uv run pytest -m integration tests/test_relevance_selector_integration.py`.
+
+**Coverage**:
+- Each data case runs once per model: vault notes, a limit of 1, a pool of 30 candidates, web triage, and no matching candidate
+- The first model reply must be a valid selection, because the tests make one attempt and do not retry
+- A valid selection is non-empty, has no duplicates, stays inside the limit, and puts a relevant candidate first
+- `SelectorReranker` with real vault chunks
+
+### [tests/selection_fakes.py](../tests/selection_fakes.py)
+Scripted chat model that validates replies against the schema that the code under test requests. Search and triage tests use it.
 
 ### [tests/test_config.py](../tests/test_config.py)
 Tests for `ServerConfig` creation, environment variable reading, defaults, empty values, `.env` precedence, CLI overrides, invalid values that raise `ValidationError`, and the router warnings.

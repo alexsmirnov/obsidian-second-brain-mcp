@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from mcps.config import RagSettings, RouterSettings, SearchSettings, ServerConfig
 from mcps.rag.llm_reranker import LlmReranker
-from mcps.rag.reranking import LangChainReranker
+from mcps.rag.reranking import SelectorReranker
 from mcps.rag.search import HypotheticalDocumentGenerator, SemanticSearchEngine
 from mcps.rag.vault import _create_search_engine, create_reranker
 
@@ -51,9 +51,8 @@ def test_create_search_engine_with_rag_infer_model_wires_hyde_and_reranker() -> 
         search_engine.hypothetical_document_generator,
         HypotheticalDocumentGenerator,
     )
-    assert isinstance(search_engine.reranker, LangChainReranker)
+    assert isinstance(search_engine.reranker, SelectorReranker)
     assert search_engine.hypothetical_document_generator.model is chat_instance
-    assert search_engine.reranker.model is chat_instance
     chat_model.assert_called_once_with("search-model", config.router, http_client)
 
 

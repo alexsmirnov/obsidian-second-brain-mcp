@@ -17,12 +17,18 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command, Overwrite, Send
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from mcps.common.ai_models import (
     StructuredOutputError,
     invoke_structured,
     invoke_structured_with_raw,
+)
+from mcps.common.selection import (
+    Candidate,
+    IRelevanceSelector,
+    LlmSelector,
+    SelectionError,
 )
 from mcps.config import ResearchLimits
 from mcps.research.tools import SearchResult
@@ -87,13 +93,12 @@ Produce a research plan:
 {FILTER_QUERY_INSTRUCTIONS}
 """
 
-_SELECT_URLS_PROMPT = """You choose which search results are worth reading.
-Consider the whole candidate pool against the user question, and the KNOWLEDGE GAP when present.
-Snippets are short and often hide the useful part of a page: select a candidate when its title or snippet is on the topic of the question, even if the snippet does not show the answer itself.
-Select complementary sources that cover every part of the question, in priority order by relevance and authority, and use the MAX PAGES budget when enough on-topic candidates exist.
-Prefer primary sources and official documentation: respectful media, vendor documentation, official sites, papers, known expert opinions. Related papers and articles linked from on-topic pages are relevant too.
-Return object with `candidates` array, the 0-based indices of at most MAX PAGES candidates without duplicates of the same article. 
-Return an empty `candidates` list only when no candidate is on the topic of the question, for example: all pages describe sports and celebrities for scientific question.
+_TRIAGE_INSTRUCTIONS = """You choose which search results are worth reading.
+The query holds the user question, and the KNOWLEDGE GAP when present. Consider the whole candidate pool against it.
+Each candidate shows a URL, a title and a snippet. Snippets are short and often hide the useful part of a page: select a candidate when its title or snippet is on the topic of the question, even if the snippet does not show the answer itself.
+Select complementary sources that cover every part of the question, in priority order by relevance and authority, and use the whole limit when enough on-topic candidates exist.
+Prefer primary sources and official documentation: reputable media, vendor documentation, official sites, papers, known expert opinions. Related papers and articles linked from on-topic pages are relevant too.
+Do not select several candidates that are duplicates of the same article.
 """
 
 _REFLECTION_PROMPT = f"""You are the reasoning engine of a web research agent.
@@ -132,6 +137,10 @@ _FINALIZE_PROMPT = """Write the final answer to the user's question using ONLY t
     - End with a short `Not found:` list of checklist items that are open or unavailable, and other parts the fetched pages and established knowledge cannot answer.
 - `sources`: URLs of the fetched pages the answer rests on.
 - If no fetched page supports an answer, report it in explanation.
+
+Reply with one JSON object and nothing else, in this shape:
+{"answer": "<1-3 sentences>", "explanation": "<extended answer>", "sources": ["<url>", "<url>"]}
+Use exactly these keys. Markdown is allowed only inside the string values, never around the JSON object.
 """
 
 _PLAIN_FINALIZE_PROMPT = """Write the final answer to the user's question using the fetched pages in the conversation above.
@@ -189,18 +198,6 @@ class ResearchPlan(FetchQuery):
 
     search_queries: list[str] = Field(min_length=1, description="3-8 word search queries, one dimension each")
     links: list[str] = Field(default_factory=list, description="HTTP(S) URLs to read directly")
-
-
-class SelectedPages(BaseModel):
-    """Triage output: 0-based candidate indices in priority order."""
-
-    candidates: list[int] = Field(default_factory=list, description="0-based candidate indices, priority order")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _wrap_bare_list(cls, data: Any) -> Any:
-        """Accept a bare JSON array of indices, which some models return."""
-        return {"candidates": data} if isinstance(data, list) else data
 
 
 class Reflection(ResearchPlan):
@@ -427,6 +424,7 @@ class ResearchAgent:
     graph: CompiledStateGraph
     limits: ResearchLimits
     clock: Callable[[], float]
+    triage_selector: IRelevanceSelector
 
     def __init__(
         self,
@@ -434,10 +432,17 @@ class ResearchAgent:
         *,
         limits: ResearchLimits,
         clock: Callable[[], float] = time.monotonic,
+        triage_selector: IRelevanceSelector | None = None,
     ) -> None:
         self.config = config
         self.limits = limits
         self.clock = clock
+        self.triage_selector = triage_selector or LlmSelector(
+            config.fast,
+            instructions=_TRIAGE_INSTRUCTIONS,
+            label="triage",
+            attempts=limits.max_parse_attempts,
+        )
         self.graph = self.create_graph()
 
     def create_graph(self) -> CompiledStateGraph:
@@ -584,48 +589,37 @@ class ResearchAgent:
         candidates: list[SearchResult],
         budget: int,
     ) -> list[str]:
-        """Ask the fast model for candidate indices.
+        """Ask the triage selector for the most relevant candidates.
 
-        An empty choice falls back to random candidates up to ``budget``; a model
-        error falls back to no triage.
+        A selection failure falls back to random candidates up to ``budget``.
         """
         gap = state.get("knowledge_gap", "").strip()
-        lines = [
-            f"Question: {state['original_question']}",
-            *([f"KNOWLEDGE GAP: {gap}"] if gap else []),
-            f"MAX PAGES: {budget}",
+        query = "\n".join(
+            [
+                f"Question: {state['original_question']}",
+                *([f"KNOWLEDGE GAP: {gap}"] if gap else []),
+            ]
+        )
+        records = [
+            Candidate(text=f"{candidate.url}\n{candidate.title}\n{candidate.snippet}")
+            for candidate in candidates
         ]
-        for index, candidate in enumerate(candidates):
-            lines.append(f"[{index}] {candidate.url}")
-            lines.append(candidate.title)
-            lines.append(candidate.snippet)
-        prompt = "\n".join(lines)
-        logger.debug("[triage] prompt:\n%s", prompt)
+        logger.debug("[triage] query: %s, %d candidates", query, len(records))
         try:
-            selected = await invoke_structured(
-                self.config.fast,
-                SelectedPages,
-                [SystemMessage(_SELECT_URLS_PROMPT), HumanMessage(prompt)],
-                attempts=self.limits.max_parse_attempts,
-                label="triage",
-            )
-        except Exception as error:  # triage must never fail a round
-            logger.warning("URL triage failed, using links only: %s", error)
-            return []
-        valid_urls = [
-            candidates[index].url
-            for index in selected.candidates
-            if 0 <= index < len(candidates)
-        ]
-        chosen = _dedupe(valid_urls, str, budget)
-        if not chosen:
+            positions = await self.triage_selector.select(query, records, limit=budget)
+        except SelectionError as error:
             fallback = random.sample(candidates, min(budget, len(candidates)))
-            chosen = [candidate.url for candidate in fallback]
-            logger.warning("Triage selected no pages, falling back to %d random candidates", len(chosen))
+            logger.warning(
+                "Triage failed, falling back to %d random candidates: %s",
+                len(fallback),
+                error,
+            )
+            return [candidate.url for candidate in fallback]
+        chosen = _dedupe([candidates[position].url for position in positions], str, budget)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                "[triage] indices=%s chosen=%s not selected=%s",
-                selected.candidates,
+                "[triage] positions=%s chosen=%s not selected=%s",
+                positions,
                 chosen,
                 [candidate.url for candidate in candidates if candidate.url not in chosen],
             )
