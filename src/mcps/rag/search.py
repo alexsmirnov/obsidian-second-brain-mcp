@@ -21,13 +21,16 @@ from .reranking import IRerankingService
 
 logger = logging.getLogger("mcps.search")
 
-QUERY_SYSTEM_PROMPT = """Act as a technical knowledge base. Generate a short,
-3-to-5 sentances mock document chunk that directly resolves the following search query.
-
-- If the query implies code or implementation: Write a raw markdown code block showing function definitions, key libraries, and syntax architecture.
-- If the query is scientific or theoretical: Use precise equations, variables, and data dense technical notation.
-- If query is finacial or legal, use professional language
-- Do not explain the code/math. Do not write a conversational intro. Keep it under 120 tokens total."""
+QUERY_SYSTEM_PROMPT = (
+    "You write a short passage that could appear in a personal knowledge-base "
+    "note that answers a search query.\n"
+    "- Write 3 to 5 sentences of plain prose, like a clear note. Use the specific "
+    "terms, names and concepts that an answering note would contain.\n"
+    "- Do not write code, function signatures or headings, unless the query "
+    "explicitly asks for code. Never write a bare signature.\n"
+    "- Do not explain what you are doing and do not repeat the query.\n"
+    "- Keep it under 100 words."
+)
 
 
 class HypotheticalDocumentGenerator:
