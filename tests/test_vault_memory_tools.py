@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from datetime import datetime
+import os
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import frontmatter
+import httpx
 import pytest
 from fastmcp import Client, Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -77,10 +81,38 @@ class FakeVault:
         return to_source_path(pick_note(matches))
 
 
+class FakeRecallVault:
+    """Search boundary for recall: canned hits per scope path, records the calls."""
+
+    MODIFIED_AT = 1764374400.0  # 2025-11-29 00:00 UTC
+
+    def __init__(self, hits: dict[str, list[str]], fail: bool = False):
+        self.hits = hits
+        self.fail = fail
+        self.calls: list[dict[str, Any]] = []
+
+    async def search(
+        self, query: str, tags: list[str] | None = None, path: str | None = None
+    ) -> list[Any]:
+        self.calls.append({"query": query, "path": path})
+        if self.fail:
+            raise RuntimeError("index is down")
+        return [
+            SimpleNamespace(
+                source_path=source_path,
+                description=f"About {Path(source_path).stem}",
+                title=Path(source_path).stem,
+                wikilink_name=Path(source_path).stem,
+                modified_at=self.MODIFIED_AT,
+            )
+            for source_path in self.hits.get(path or "", [])
+        ]
+
+
 def make_context(
     vault: Path,
     memory_dir: str = "Memory",
-    search_vault: FakeSearchVault | FakeVault | None = None,
+    search_vault: FakeSearchVault | FakeVault | FakeRecallVault | None = None,
 ) -> Context:
     config = ServerConfig(
         vault=VaultSettings(VAULT=vault, MEMORY_DIR=memory_dir),
@@ -114,7 +146,7 @@ def read_memory(vault: Path, note_path: str) -> frontmatter.Post:
 async def add(vault: Path, name: str = "Fact", **kwargs: Any) -> str:
     kwargs.setdefault("content", "A fact. More.")
     kwargs.setdefault("description", "A fact.")
-    result = await vault_memory.add_memory(
+    result = await vault_memory.remember(
         name=name, ctx=make_context(vault), **kwargs
     )
     return result.note_path
@@ -122,7 +154,41 @@ async def add(vault: Path, name: str = "Fact", **kwargs: Any) -> str:
 
 async def delete(vault: Path, note: str) -> str:
     ctx = make_context(vault, search_vault=FakeVault(vault))
-    return (await vault_memory.delete_memory(note, ctx)).deleted
+    return (await vault_memory.forget(note, ctx)).deleted
+
+
+async def recall(
+    vault: Path,
+    search_vault: FakeRecallVault,
+    memory_dir: str = "Memory",
+    **kwargs: Any,
+) -> str:
+    ctx = make_context(vault, memory_dir, search_vault)
+    return await vault_memory.recall(ctx=ctx, **kwargs)
+
+
+def write_memory_file(
+    vault: Path, rel: str, description: str | None, mtime: float
+) -> Path:
+    """Write a note (frontmatter only when a description is given), set its mtime."""
+    path = vault / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if description is None:
+        path.write_text("Only a body.\n", encoding="utf-8")
+    else:
+        note = frontmatter.Post("Body.", description=description)
+        path.write_text(frontmatter.dumps(note) + "\n", encoding="utf-8")
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+@asynccontextmanager
+async def index_client(vault: Path) -> AsyncGenerator[httpx.AsyncClient]:
+    """HTTP client over the real server app; the lifespan (RAG index) is not run."""
+    server = create_server(ServerConfig(vault=VaultSettings(VAULT=vault)))
+    transport = httpx.ASGITransport(app=server.mcp.http_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
 
 
 class TestAddMemory:
@@ -144,7 +210,7 @@ class TestAddMemory:
         assert note_path == "/Memory/Проект/Мой факт"
 
     async def test_custom_memory_dir(self, tmp_path: Path):
-        result = await vault_memory.add_memory(
+        result = await vault_memory.remember(
             name="T",
             description="d",
             content="x",
@@ -251,7 +317,7 @@ class TestAddMemory:
 
 class TestAddMemoryResult:
     async def test_result_holds_only_the_note_path(self, tmp_path: Path):
-        result = await vault_memory.add_memory(
+        result = await vault_memory.remember(
             name="T",
             description="d",
             content="x",
@@ -305,7 +371,7 @@ class TestDeleteMemory:
             RecordingScheduler()
         )
 
-        await vault_memory.delete_memory(note_path, ctx)
+        await vault_memory.forget(note_path, ctx)
 
         assert events == ["refresh", "resolve"]
 
@@ -358,8 +424,8 @@ class TestRegistration:
         tools = {tool.name: tool for tool in await server.mcp.list_tools()}
 
         assert "update_memory" not in tools
-        add_tool = tools["add_memory"]
-        delete_tool = tools["delete_memory"]
+        add_tool = tools["remember"]
+        delete_tool = tools["forget"]
         assert add_tool.annotations is not None
         assert add_tool.annotations.read_only_hint is False
         assert add_tool.annotations.destructive_hint is False
@@ -367,12 +433,12 @@ class TestRegistration:
         assert delete_tool.annotations.read_only_hint is False
         assert delete_tool.annotations.destructive_hint is True
 
-    async def test_add_memory_takes_only_four_arguments(self, tmp_path: Path):
+    async def test_remember_takes_only_four_arguments(self, tmp_path: Path):
         server = create_server(ServerConfig(vault=VaultSettings(VAULT=tmp_path)))
 
         tools = {tool.name: tool for tool in await server.mcp.list_tools()}
 
-        schema = tools["add_memory"].parameters
+        schema = tools["remember"].parameters
         assert set(schema["properties"]) == {
             "name",
             "description",
@@ -382,12 +448,12 @@ class TestRegistration:
         assert set(schema["required"]) == {"name", "description", "content"}
         assert schema["properties"]["project"]["default"] == "general"
 
-    async def test_delete_memory_takes_a_note_reference(self, tmp_path: Path):
+    async def test_forget_takes_a_note_reference(self, tmp_path: Path):
         server = create_server(ServerConfig(vault=VaultSettings(VAULT=tmp_path)))
 
         tools = {tool.name: tool for tool in await server.mcp.list_tools()}
 
-        schema = tools["delete_memory"].parameters
+        schema = tools["forget"].parameters
         assert set(schema["properties"]) == {"note"}
         assert "partial path" in schema["properties"]["note"]["description"]
 
@@ -396,13 +462,65 @@ class TestRegistration:
 
         names = {tool.name for tool in await server.mcp.list_tools()}
 
-        assert {"add_memory", "update_memory", "delete_memory"}.isdisjoint(names)
+        assert {
+            "remember",
+            "update_memory",
+            "forget",
+            "recall",
+        }.isdisjoint(names)
+
+    async def test_memory_tools_are_always_loaded(self, tmp_path: Path):
+        server = create_server(ServerConfig(vault=VaultSettings(VAULT=tmp_path)))
+
+        tools = await server.mcp.list_tools()
+
+        always_loaded = {
+            tool.name
+            for tool in tools
+            if (tool.meta or {}).get("anthropic/alwaysLoad") is True
+        }
+        assert always_loaded == {"recall", "remember", "forget"}
+
+    async def test_recall_is_read_only(self, tmp_path: Path):
+        server = create_server(ServerConfig(vault=VaultSettings(VAULT=tmp_path)))
+
+        tools = {tool.name: tool for tool in await server.mcp.list_tools()}
+
+        recall_tool = tools["recall"]
+        assert recall_tool.annotations is not None
+        assert recall_tool.annotations.read_only_hint is True
+        schema = recall_tool.parameters
+        assert set(schema["properties"]) == {"query", "project", "limit"}
+        assert schema["required"] == ["query"]
+        assert schema["properties"]["project"]["default"] == "general"
+        assert schema["properties"]["limit"]["default"] == 6
+
+    @pytest.mark.parametrize(
+        ("tool_name", "phrases"),
+        [
+            ("recall", ["before"]),
+            ("remember", ["preference", "correct"]),
+            ("forget", ["forget"]),
+        ],
+    )
+    async def test_memory_descriptions_name_triggers_and_fit_limit(
+        self, tmp_path: Path, tool_name: str, phrases: list[str]
+    ):
+        server = create_server(ServerConfig(vault=VaultSettings(VAULT=tmp_path)))
+
+        tools = {tool.name: tool for tool in await server.mcp.list_tools()}
+
+        description = tools[tool_name].description
+        assert description is not None
+        assert len(description) < 4096
+        for phrase in phrases:
+            assert phrase in description
 
 
 class TestSchemaValidation:
     async def test_valid_call_writes_note(self, tmp_path: Path):
         async with Client(make_memory_server(tmp_path)) as client:
-            result = await client.call_tool("add_memory", VALID_ARGS)
+            result = await client.call_tool("remember", VALID_ARGS)
 
         assert result.structured_content is not None
         assert result.structured_content["note_path"] == "/Memory/general/Fact"
@@ -429,6 +547,279 @@ class TestSchemaValidation:
     ):
         async with Client(make_memory_server(tmp_path)) as client:
             with pytest.raises(ToolError):
-                await client.call_tool("add_memory", arguments)
+                await client.call_tool("remember", arguments)
 
         assert not (tmp_path / "Memory").exists()
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"query": ""},
+            {"query": "q", "limit": 0},
+            {"query": "q", "limit": 21},
+        ],
+    )
+    async def test_recall_arguments_out_of_bounds_are_rejected(
+        self, tmp_path: Path, arguments: dict[str, Any]
+    ):
+        async with Client(make_memory_server(tmp_path)) as client:
+            with pytest.raises(ToolError, match="validation error"):
+                await client.call_tool("recall", arguments)
+
+
+NOTE_DATE = date(2025, 11, 29)
+
+
+def cap_entries() -> list[vault_memory.MemoryEntry]:
+    """30 entries whose lines are 187 chars each (see the cap fixture math)."""
+    return [
+        vault_memory.MemoryEntry(f"/Memory/general/N{i:02d}", "d" * 150, NOTE_DATE)
+        for i in range(30)
+    ]
+
+
+def cap_line(index: int) -> str:
+    return f"- [2025-11-29] (/Memory/general/N{index:02d}) {'d' * 150}"
+
+
+class TestFormatMemoryLines:
+    def test_formats_date_path_and_description(self):
+        entries = [
+            vault_memory.MemoryEntry("/Memory/general/A", "Uses uv", NOTE_DATE)
+        ]
+
+        result = vault_memory.format_memory_lines(entries)
+
+        assert result == "- [2025-11-29] (/Memory/general/A) Uses uv"
+
+    def test_empty_input_gives_empty_text(self):
+        assert vault_memory.format_memory_lines([]) == ""
+
+    def test_cap_drops_tail_and_reports_count(self):
+        result = vault_memory.format_memory_lines(cap_entries())
+
+        lines = result.splitlines()
+        assert len(lines) == 11
+        assert lines[:10] == [cap_line(i) for i in range(10)]
+        assert lines[10] == "- (20 more not shown; use recall)"
+        assert len(result) == 1920
+
+    def test_marker_alone_when_first_line_does_not_fit(self):
+        entries = cap_entries()
+
+        with_marker = vault_memory.format_memory_lines(entries, max_chars=100)
+        without_room = vault_memory.format_memory_lines(entries, max_chars=10)
+
+        assert with_marker == "- (30 more not shown; use recall)"
+        assert without_room == ""
+
+
+class TestRecallMemory:
+    async def test_project_hits_come_before_general(self, tmp_path: Path):
+        search = FakeRecallVault(
+            {
+                "Memory/app/": ["Memory/app/P.md"],
+                "Memory/general/": ["Memory/general/G.md"],
+            }
+        )
+
+        result = await recall(tmp_path, search, query="q", project="app")
+
+        lines = result.splitlines()
+        assert len(lines) == 2
+        assert "(/Memory/app/P)" in lines[0]
+        assert "(/Memory/general/G)" in lines[1]
+        assert {call["path"] for call in search.calls} == {
+            "Memory/app/",
+            "Memory/general/",
+        }
+
+    async def test_general_project_searches_once(self, tmp_path: Path):
+        search = FakeRecallVault({"Memory/general/": ["Memory/general/G.md"]})
+
+        await recall(tmp_path, search, query="q")
+
+        assert [call["path"] for call in search.calls] == ["Memory/general/"]
+
+    async def test_duplicate_chunks_of_one_note_appear_once(self, tmp_path: Path):
+        search = FakeRecallVault(
+            {"Memory/general/": ["Memory/general/G.md", "Memory/general/G.md"]}
+        )
+
+        result = await recall(tmp_path, search, query="q")
+
+        assert len(result.splitlines()) == 1
+        assert "/Memory/general/G" in result
+
+    async def test_limit_caps_distinct_notes(self, tmp_path: Path):
+        search = FakeRecallVault(
+            {
+                "Memory/app/": [f"Memory/app/P{i}.md" for i in range(5)],
+                "Memory/general/": [f"Memory/general/G{i}.md" for i in range(5)],
+            }
+        )
+
+        result = await recall(tmp_path, search, query="q", project="app", limit=3)
+
+        lines = result.splitlines()
+        assert len(lines) == 3
+        assert all("(/Memory/app/" in line for line in lines)
+
+    async def test_wildcard_project_does_not_leak_other_projects(
+        self, tmp_path: Path
+    ):
+        search = FakeRecallVault(
+            {"Memory/team_a/": ["Memory/team_a/A.md", "Memory/teamXa/B.md"]}
+        )
+
+        result = await recall(tmp_path, search, query="q", project="team_a")
+
+        assert "/Memory/team_a/A" in result
+        assert "teamXa" not in result
+
+    async def test_line_uses_description_and_modified_date(self, tmp_path: Path):
+        search = FakeRecallVault({"Memory/general/": ["Memory/general/G.md"]})
+
+        result = await recall(tmp_path, search, query="q")
+
+        assert result == "- [2025-11-29] (/Memory/general/G) About G"
+
+    async def test_no_hits_returns_no_memories_text(self, tmp_path: Path):
+        result = await recall(tmp_path, FakeRecallVault({}), query="q")
+
+        assert result == "No memories found."
+
+    @pytest.mark.parametrize("project", ["a/b", "..", "   "])
+    async def test_unusable_project_is_rejected(self, tmp_path: Path, project: str):
+        search = FakeRecallVault({})
+
+        with pytest.raises(ToolError):
+            await recall(tmp_path, search, query="q", project=project)
+
+        assert search.calls == []
+
+    async def test_search_failure_is_a_tool_error(self, tmp_path: Path):
+        search = FakeRecallVault({}, fail=True)
+
+        with pytest.raises(ToolError, match=r"^Memory search failed"):
+            await recall(tmp_path, search, query="q")
+
+    async def test_custom_memory_dir_scopes_search(self, tmp_path: Path):
+        search = FakeRecallVault({})
+
+        await recall(tmp_path, search, memory_dir="Notes/Mem", query="q")
+
+        assert [call["path"] for call in search.calls] == ["Notes/Mem/general/"]
+
+    async def test_memory_dir_slashes_do_not_reach_the_search_scope(
+        self, tmp_path: Path
+    ):
+        search = FakeRecallVault({})
+
+        await recall(tmp_path, search, memory_dir="Notes/Mem/", query="q")
+
+        assert [call["path"] for call in search.calls] == ["Notes/Mem/general/"]
+
+
+OLD =1764288000.0  # 2025-11-28 00:00 UTC
+NEW = 1764374400.0  # 2025-11-29 00:00 UTC
+NOON = 1764417600.0  # 2025-11-29 12:00 UTC
+
+GENERAL_LINE = "- [2025-11-28] (/Memory/general/G) general fact"
+
+
+def write_index_fixture(vault: Path) -> None:
+    write_memory_file(vault, "Memory/app/Old.md", "old fact", OLD)
+    write_memory_file(vault, "Memory/app/New.md", "new fact", NEW)
+    write_memory_file(vault, "Memory/general/G.md", "general fact", OLD)
+
+
+class TestMemoryIndexRoute:
+    async def test_lists_project_newest_first_then_general(self, tmp_path: Path):
+        write_index_fixture(tmp_path)
+
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index", params={"project": "app"})
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/plain")
+        assert response.text.splitlines() == [
+            "- [2025-11-29] (/Memory/app/New) new fact",
+            "- [2025-11-28] (/Memory/app/Old) old fact",
+            GENERAL_LINE,
+        ]
+
+    async def test_without_project_lists_general_only(self, tmp_path: Path):
+        write_index_fixture(tmp_path)
+
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index")
+
+        assert response.status_code == 200
+        assert response.text.splitlines() == [GENERAL_LINE]
+
+    async def test_general_project_is_listed_once(self, tmp_path: Path):
+        write_index_fixture(tmp_path)
+
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index", params={"project": "general"})
+
+        assert response.text.splitlines() == [GENERAL_LINE]
+
+    async def test_missing_folders_return_empty_body(self, tmp_path: Path):
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index", params={"project": "app"})
+
+        assert response.status_code == 200
+        assert response.text == ""
+
+    @pytest.mark.parametrize(
+        "project", ["a/b", "..", "p" * (vault_memory.MAX_PROJECT_LENGTH + 1)]
+    )
+    async def test_unusable_project_returns_400(self, tmp_path: Path, project: str):
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index", params={"project": project})
+
+        assert response.status_code == 400
+
+    async def test_blank_project_lists_general_only(self, tmp_path: Path):
+        write_index_fixture(tmp_path)
+
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index", params={"project": "  "})
+
+        assert response.status_code == 200
+        assert response.text.splitlines() == [GENERAL_LINE]
+
+    async def test_missing_description_falls_back_to_file_stem(
+        self, tmp_path: Path
+    ):
+        write_memory_file(tmp_path, "Memory/general/Plain.md", None, NEW)
+
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index")
+
+        assert response.text == "- [2025-11-29] (/Memory/general/Plain) Plain"
+
+    async def test_symlink_leaving_memory_root_is_skipped(self, tmp_path: Path):
+        outside = write_memory_file(tmp_path, "outside.md", "leaked", NEW)
+        write_memory_file(tmp_path, "Memory/general/G.md", "general fact", OLD)
+        (tmp_path / "Memory/general/Out.md").symlink_to(outside)
+
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index")
+
+        assert response.text == GENERAL_LINE
+
+    async def test_long_index_is_capped(self, tmp_path: Path):
+        for index in range(30):
+            write_memory_file(
+                tmp_path, f"Memory/general/N{index:02d}.md", "d" * 150, NOON - index
+            )
+        marker = "- (20 more not shown; use recall)"
+        expected = "\n".join([*(cap_line(i) for i in range(10)), marker])
+
+        async with index_client(tmp_path) as client:
+            response = await client.get("/memory/index")
+
+        assert response.text == expected

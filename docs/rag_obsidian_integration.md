@@ -245,7 +245,7 @@ Implementation: [vault.py:480-609](../src/mcps/rag/vault.py#L480-L609), [obsidia
 
 ### Agent Memory #search
 
-Agents save memories with `add_memory` and remove them with `delete_memory`. A memory is a normal vault note, so `obsidian_search`, `obsidian_read_note`, and `obsidian_traverse_relations` find it without any change. The memory tools do not touch the index. Each read tool call waits up to 20 seconds for an index refresh. If a refresh was already running when the memory changed, the change can appear one call later.
+Agents save memories with `remember` and remove them with `forget`. A memory is a normal vault note, so `obsidian_search`, `obsidian_read_note`, and `obsidian_traverse_relations` find it without any change. The memory tools do not touch the index. Each read tool call waits up to 20 seconds for an index refresh. If a refresh was already running when the memory changed, the change can appear one call later.
 
 The folder layout carries the project of a memory. A memory lives in `<memory_dir>/<project>/<name>.md`. The `project` argument defaults to `general`, which holds knowledge for all projects. A search with the `path` filter `Memory/<project>/` returns one project only. `name` and `project` are used as given, with whitespace runs collapsed. Each must be one file name: it cannot be empty, contain `/` or `\`, be `.` or `..`, or end with `.md`. Letters of any script are kept.
 
@@ -253,9 +253,19 @@ Each note has the frontmatter fields `description`, `project`, `created`, and `s
 
 One memory holds one fact. The content is limited to 4,000 characters, which is a few search chunks. A longer text is rejected, and the agent splits it into several memories linked with `[[note]]`. Separate notes can be deleted one by one, and the chunker would merge small sections of one note into one chunk. The limit is on one note only. There is no limit on the number of memories, because memories are found by search and are not loaded into the context as a whole.
 
-`add_memory` returns the vault path of the new note in `note_path`, for example `/Memory/general/uv-lock`.
+`remember` returns the vault path of the new note in `note_path`, for example `/Memory/general/uv-lock`.
 
-Both tools touch only files inside the memory folder. Before the file operation they resolve symlinks and check with `Path.is_relative_to` that the target is still below the memory folder. A symlink that stays inside the folder is allowed; one that leaves it is refused. The check runs before the file operation, so someone who can already change the vault folders can still swap a folder for a symlink in between. `add_memory` creates the file with exclusive mode, so it never overwrites an existing note. `delete_memory` takes the same note references as `obsidian_read_note`: a full path with a leading `/`, a partial path, or a bare name. It resolves them with the vault's `resolve_source_path`, after an index refresh, and refuses a note outside the memory folder. It removes folders that the deletion left empty.
+`recall` searches the memories of one project first and then the `general` memories. It takes `query`, `project` (default `general`), and `limit` (1 to 20, default 6). It returns up to `limit` distinct notes as lines `- [YYYY-MM-DD] (<note_path>) <description>`. The date is the last change of the note. The text has at most 2,000 characters. If that limit cuts the list, the last line is `- (N more not shown; use recall)`, where N counts the notes that the limit removed. Notes beyond `limit` are not counted.
+
+If nothing matches, the result is `No memories found.` For the `general` project the tool runs one search. For another project it runs two searches at the same time. The `path` filter of the search is a prefix match that treats `%` and `_` as wildcards, so the tool drops every hit outside the exact folder `<memory_dir>/<project>/`. If the search fails, the tool returns an error that starts with `Memory search failed`.
+
+The server also serves `GET /memory/index?project=<name>` as plain text. Client hooks that run before the MCP connection exists can call it. The route lists all notes in `<memory_dir>/<project>/`, newest first, and then all notes in `<memory_dir>/general/`. It uses the same line format and the same 2,000-character limit as `recall`. It reads the files from disk and does not use the search index.
+
+If `project` is empty or missing, the route lists the `general` notes only. If `project` is not a usable folder name, the route answers with status 400. If a note has no `description`, the route shows the file name. The route skips a note whose symlink leaves the memory folder. The route has no authentication, like every tool on the HTTP transport. Any client that can reach the server can read the memory descriptions, so bind the server to a trusted network only.
+
+The three memory tools carry the metadata `anthropic/alwaysLoad: true`. A client that supports it loads these tools at the start of a session, and not after a tool search. The other tools stay deferred. When a vault is set, the server instructions start with a persistent memory rule. The rule tells the agent when to call each memory tool. The server cannot force a call, so client hooks must trigger recall and save.
+
+`remember` and `forget` touch only files inside the memory folder. Before the file operation they resolve symlinks and check with `Path.is_relative_to` that the target is still below the memory folder. A symlink that stays inside the folder is allowed; one that leaves it is refused. The check runs before the file operation, so someone who can already change the vault folders can still swap a folder for a symlink in between. `remember` creates the file with exclusive mode, so it never overwrites an existing note. `forget` takes the same note references as `obsidian_read_note`: a full path with a leading `/`, a partial path, or a bare name. It resolves them with the vault's `resolve_source_path`, after an index refresh, and refuses a note outside the memory folder. It removes folders that the deletion left empty.
 
 Implementation: [vault_memory.py](../src/mcps/tools/vault_memory.py)
 

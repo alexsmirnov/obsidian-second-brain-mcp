@@ -68,7 +68,7 @@ Path to the Obsidian vault root directory. The `--vault` command line option win
 **Used by**: [src/mcps/server.py](../src/mcps/server.py), [src/mcps/rag/vault.py](../src/mcps/rag/vault.py), [src/mcps/tools/obsidian_vault.py](../src/mcps/tools/obsidian_vault.py)
 
 #### `MEMORY_DIR` (optional) #env
-Vault folder where `add_memory` writes agent memories and where `delete_memory` can remove them.
+Vault folder where `remember` writes agent memories, where `forget` can remove them, and which `recall` and `GET /memory/index` read.
 **Attribute**: `vault.memory_dir`
 **Format**: Relative folder path inside the vault, with `/` separators
 **Example**: `Notes/Memory`

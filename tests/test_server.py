@@ -3,10 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import pytest
-
 from mcps.config import ServerConfig, VaultSettings
-from mcps.server import create_server, main, parse_args
+from mcps.server import main, parse_args
 
 
 class TestParseArgs:
