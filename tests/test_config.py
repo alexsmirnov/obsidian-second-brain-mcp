@@ -11,6 +11,52 @@ from pydantic import ValidationError
 
 from mcps.config import ResearchLimits, RouterSettings, ServerConfig, create_config
 
+
+def test_webclaw_port_defaults_to_first_extension_port():
+    # Arrange / Act
+    config = create_config()
+
+    # Assert
+    assert config.webclaw.port == 18080
+    assert config.webclaw.bridge_key is None
+
+
+def test_webclaw_settings_read_port_and_hide_pairing_key(monkeypatch):
+    # Arrange
+    key = "42" * 32
+    monkeypatch.setenv("WEBCLAW_BRIDGE_KEY", key)
+    monkeypatch.setenv("WEBCLAW_PORT", "18109")
+
+    # Act
+    config = create_config()
+
+    # Assert
+    assert config.webclaw.port == 18109
+    assert config.webclaw.bridge_key.get_secret_value() == key
+    assert key not in repr(config)
+
+
+@pytest.mark.parametrize("port", ["18079", "18110"])
+def test_webclaw_settings_reject_ports_the_extension_does_not_scan(monkeypatch, port):
+    # Arrange
+    monkeypatch.setenv("WEBCLAW_PORT", port)
+
+    # Act / Assert
+    with pytest.raises(ValidationError, match="port"):
+        create_config()
+
+
+def test_webclaw_settings_reject_bad_key_without_echoing_it(monkeypatch):
+    # Arrange
+    key = "invalid-pairing-key"
+    monkeypatch.setenv("WEBCLAW_BRIDGE_KEY", key)
+
+    # Act / Assert
+    with pytest.raises(ValidationError, match="64 hex characters") as error:
+        create_config()
+    assert key not in str(error.value)
+
+
 # (env name, attribute path, sample env value, parsed value, default, extra env)
 ENV_FIELDS = [
     ("ROUTER_API_BASE", "router.api_base", "http://r:4000", "http://r:4000", "", {}),

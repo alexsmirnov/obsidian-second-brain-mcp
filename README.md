@@ -85,7 +85,13 @@ Build and run the server as a standalone container with streamable HTTP transpor
 docker build -t mcps:local .
 
 # Run container (vault and secrets are mounted/injected explicitly)
-docker run --rm --env-file .env -e VAULT=/vault -v <host-vault-path>:/vault -p 8000:8000 mcps:local
+docker run --rm --env-file .env -e VAULT=/vault -v <host-vault-path>:/vault -p 127.0.0.1:8000:8000 mcps:local
 ```
 
 The server is reachable at `http://localhost:8000/mcp`.
+
+## WebClaw
+
+WebClaw controls Chrome through a separate MCP endpoint on the same HTTP port. Put the extension's pairing key in `.env` as `WEBCLAW_BRIDGE_KEY` and run `docker compose up -d --build`. Add `http://127.0.0.1:8000/webclaw/mcp` as a Streamable HTTP server in your MCP client. Keep `http://127.0.0.1:8000/mcp` for Obsidian and web research, or connect to just the server you need.
+
+Open Chrome with the paired extension. WebClaw tools appear after it connects; refresh the client's tool list if needed. The extension connects to a separate WebSocket port, `127.0.0.1:18080` by default. Screenshots are returned inline, and the WebClaw tools cannot read or write server files. Keep WebClaw local to one trusted user; the pairing key does not authenticate MCP clients. For port settings and setup without Docker, see [WebClaw configuration](docs/config_environment.md#webclaw).

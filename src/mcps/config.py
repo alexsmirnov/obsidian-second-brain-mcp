@@ -1,6 +1,7 @@
 # mcps/config.py
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlparse
@@ -10,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
     field_validator,
     model_validator,
 )
@@ -29,6 +31,7 @@ __all__ = [
     "SearchSettings",
     "ServerConfig",
     "VaultSettings",
+    "WebClawSettings",
     "create_config",
 ]
 
@@ -291,6 +294,24 @@ class ResearchSettings(_EnvGroup):
     job_ttl_seconds: float = Field(default=3600.0, gt=0)
 
 
+class WebClawSettings(_EnvGroup):
+    """Local Chrome extension bridge; disabled without a pairing key."""
+
+    model_config = SettingsConfigDict(env_prefix="WEBCLAW_", hide_input_in_errors=True)
+
+    bridge_key: SecretStr | None = None
+    port: int = Field(default=18080, ge=18080, le=18109)
+
+    @field_validator("bridge_key")
+    @classmethod
+    def _validate_bridge_key(cls, key: SecretStr | None) -> SecretStr | None:
+        if key is not None and not re.fullmatch(
+            r"[0-9a-fA-F]{64}", key.get_secret_value()
+        ):
+            raise ValueError("WEBCLAW_BRIDGE_KEY must be 64 hex characters")
+        return key
+
+
 ENV_GROUPS: tuple[type[BaseSettings], ...] = (
     RouterSettings,
     RagSettings,
@@ -303,6 +324,7 @@ ENV_GROUPS: tuple[type[BaseSettings], ...] = (
     FetchSettings,
     ResearchLimits,
     ResearchSettings,
+    WebClawSettings,
 )
 
 
@@ -322,6 +344,7 @@ class ServerConfig(BaseModel):
     fetch: FetchSettings = Field(default_factory=FetchSettings)
     research: ResearchSettings = Field(default_factory=ResearchSettings)
     research_limits: ResearchLimits = Field(default_factory=ResearchLimits)
+    webclaw: WebClawSettings = Field(default_factory=WebClawSettings)
 
     @model_validator(mode="after")
     def _warn_about_models_without_router(self) -> Self:

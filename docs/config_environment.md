@@ -19,6 +19,7 @@ Environment variables, configuration options, and server settings for the MCPS M
 | `fetch` | `FetchSettings` [src/mcps/config.py:227](../src/mcps/config.py#L227) | `DECISION_MODEL`, `FETCH_RESTRICTED_DOMAINS` |
 | `research` | `ResearchSettings` [src/mcps/config.py:260](../src/mcps/config.py#L260) | `RESEARCH_FAST_MODEL`, `RESEARCH_INFER_MODEL`, `RESEARCH_WAIT_SECONDS`, `RESEARCH_JOB_TIMEOUT_SECONDS`, `RESEARCH_JOB_TTL_SECONDS` |
 | `research_limits` | `ResearchLimits` [src/mcps/config.py:245](../src/mcps/config.py#L245) | `RESEARCH_ROUND_START_BUDGET`, `RESEARCH_MAX_*` |
+| `webclaw` | `WebClawSettings` [src/mcps/config.py](../src/mcps/config.py) | `WEBCLAW_BRIDGE_KEY`, `WEBCLAW_PORT` |
 
 An empty environment variable selects the default value. The server reads only the variable names that this page lists, so a variable such as `PROVIDER` or `VAULT_DIR` has no effect. A group or `ServerConfig` rejects an unknown argument, so a misspelled field name fails at once. The list `ENV_GROUPS` [src/mcps/config.py:276](../src/mcps/config.py#L276) names every group class.
 
@@ -80,6 +81,26 @@ LanceDB table name for document storage.
 **Attribute**: `vault.table_name`
 **Default**: `documents`
 **Used by**: [src/mcps/rag/vault.py](../src/mcps/rag/vault.py)
+
+### WebClaw
+
+#### `WEBCLAW_BRIDGE_KEY` (optional) #env
+Use the pairing key from the WebClaw extension options. The key must contain 64 hex characters. An unset or empty value disables the bridge and the `/webclaw/mcp` endpoint. Keep the key private. It authenticates the extension, not MCP callers. Keep WebClaw on a loopback-only listener or port mapping for one trusted local user. Do not proxy or share the WebClaw endpoint.
+
+#### `WEBCLAW_PORT` (optional) #env
+The WebSocket port the extension connects to: `18080` by default, or one port from `18080` through `18109`. This is not the HTTP port MCP clients use. Ports `18090` and higher require extension version `0.11.0` or later. The bridge does not scan for an unused port. If it cannot start, the main MCP server still works.
+
+For a source checkout without Docker, install Node.js 22 or newer, then run:
+
+```sh
+npm --prefix src/mcps/_vendor/webclaw ci --ignore-scripts
+npm --prefix src/mcps/_vendor/webclaw run build
+uv run mcps --transport streamable-http --host 127.0.0.1 --port 8000
+```
+
+Use `http://127.0.0.1:8000/webclaw/mcp` in your MCP client. The main server stays at `/mcp` on the same port. Stdio runs only the main server. Open Chrome with the paired extension. If your client caches its tool list, refresh it after connecting or disconnecting.
+
+At INFO level, the server logs whether WebClaw is configured at HTTP startup and when the paired Chrome extension connects or disconnects. In Compose, view these messages with `docker compose logs -f server`.
 
 ## Configuration Options
 

@@ -3,6 +3,7 @@ __pycache__/
 *.py[oc]
 build/
 dist/
+node_modules/
 wheels/
 *.egg-info
 .pytest_cache

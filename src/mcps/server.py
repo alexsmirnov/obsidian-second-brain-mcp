@@ -1,14 +1,22 @@
 import argparse
 import asyncio
 import logging
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, override
 
 import httpx
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.http import StarletteWithLifespan
+from fastmcp.server.lifespan import Lifespan
 from fastmcp.server.server import Transport
+from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.responses import PlainTextResponse
+from starlette.routing import Mount, Route
 
 # from mcp import ClientCapabilities, RootsCapability
 # from mcp.server.session import ServerSession
@@ -18,15 +26,18 @@ from starlette.responses import PlainTextResponse
 # import mcps.resources.url_resource as url_resource
 import mcps.tools.obsidian_vault as obsidian_vault
 import mcps.tools.vault_memory as vault_memory
-from mcps.config import ServerConfig, create_config
+from mcps.config import ServerConfig, WebClawSettings, create_config
 from mcps.logs import setup_logging
 from mcps.rag.vault import create_vault
 from mcps.research.agent import ProgressReporter
 from mcps.research.jobs import JobNotFoundError, ResearchJobResponse, ResearchJobs
 from mcps.research.lifespan import build_research_lifespan
 from mcps.tools.vault_skills import ExposedSkillsProvider
+from mcps.tools.webclaw import WebClawProvider
 
 logger = logging.getLogger("mcps")
+
+_WEBCLAW_PATH = "/webclaw/mcp"
 
 
 @dataclass
@@ -155,6 +166,60 @@ def _progress_reporter(ctx: Context) -> ProgressReporter:
     return _report
 
 
+class _DevelopmentMCP(FastMCP):
+    def __init__(
+        self, instructions: str, lifespan: Lifespan, webclaw: WebClawSettings
+    ) -> None:
+        super().__init__(
+            "Development Automation Server",
+            instructions=instructions,
+            lifespan=lifespan,
+        )
+        self._webclaw = webclaw
+
+    @override
+    def http_app(self, *args: Any, **kwargs: Any) -> StarletteWithLifespan:
+        main_app = super().http_app(*args, **kwargs)
+        if self._webclaw.bridge_key is None:
+            logger.info("WebClaw disabled: WEBCLAW_BRIDGE_KEY is not set")
+            return main_app
+
+        if any(
+            isinstance(route, (Route, Mount))
+            and route.path.rstrip("/") == _WEBCLAW_PATH
+            for route in main_app.routes
+        ):
+            raise ValueError(f"{_WEBCLAW_PATH} is reserved for the WebClaw MCP server")
+
+        webclaw = FastMCP(
+            "WebClaw",
+            instructions=(
+                "Control Chrome through the user's paired WebClaw extension. "
+                "If no browser tools are listed, ask the user to connect the "
+                "extension, then refresh the tool list. Screenshots are inline."
+            ),
+            providers=[WebClawProvider(self._webclaw)],
+        )
+        webclaw_app = webclaw.http_app(path=_WEBCLAW_PATH, host_origin_protection=True)
+        logger.info(
+            f"WebClaw configured: MCP endpoint {_WEBCLAW_PATH}, "
+            f"Chrome bridge port {self._webclaw.port}"
+        )
+
+        @asynccontextmanager
+        async def lifespan(_app: Starlette) -> AsyncGenerator[None]:
+            # Starlette does not run child lifespans automatically.
+            async with main_app.lifespan(main_app), webclaw_app.lifespan(webclaw_app):
+                yield
+
+        app = StarletteWithLifespan(
+            routes=[Route(_WEBCLAW_PATH, webclaw_app), Mount("/", app=main_app)],
+            lifespan=lifespan,
+        )
+        app.state = main_app.state
+        return app
+
+
 class DevAutomationServer:
     def __init__(self, config: ServerConfig):
         self.config = config
@@ -163,17 +228,21 @@ class DevAutomationServer:
             server_lifespan = server_lifespan | obsidian_vault.build_obsidian_lifespan(
                 self.config
             )
-        self.mcp = FastMCP(
-            "Development Automation Server",
+        self.mcp: FastMCP = _DevelopmentMCP(
             instructions=_build_instructions(config.vault.dir is not None),
             lifespan=server_lifespan,
+            webclaw=config.webclaw,
         )
         if config.vault.dir:
             self.mcp.add_provider(
                 ExposedSkillsProvider(config.vault.dir / "Claude" / "skills")
             )
 
-    def register(self):
+    def register(self) -> None:
+        @self.mcp.custom_route("/health", methods=["GET"])
+        async def health_check(_request: Request) -> PlainTextResponse:
+            return PlainTextResponse("ok")
+
         # @self.mcp.resource("url://{encoded_url}")
         # async def url_resource_handler(encoded_url: str) -> str:
         #     return await url_resource.get_resource(encoded_url, self.config)
@@ -223,17 +292,17 @@ class DevAutomationServer:
 
         # prompts_module.setup_prompts(self.mcp, self.config)
 
-    async def start(self, transport: Transport | None = None, host: str | None = None, port: int | None = None):
+    async def start(
+        self,
+        transport: Transport | None = None,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> None:
         kwargs = {}
         if host is not None:
             kwargs["host"] = host
         if port is not None:
             kwargs["port"] = port
-        if transport in {"http","sse","streamable-http"}:
-            @self.mcp.custom_route("/health", methods=["GET"])
-            async def health_check(request):
-                """Exposes a 200 OK endpoint for Kubernetes or load balancer probes."""
-                return PlainTextResponse("ok", status_code=200)
         await self.mcp.run_async(transport=transport, **kwargs)
 
 

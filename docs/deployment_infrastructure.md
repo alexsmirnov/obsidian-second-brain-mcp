@@ -194,23 +194,25 @@ The project uses Python virtual environments for isolation:
 - Builder stage: `python:3.13-slim` with `uv`, installs locked dependencies via `uv sync --locked` into `/app/.venv`.
 - Runtime stage: `python:3.13-slim`, non-root `mcps` user, copies app source and builder `.venv`, sets `PATH=/app/.venv/bin:$PATH` and `PYTHONUNBUFFERED=1`.
 - Default command runs the server with streamable HTTP transport: `mcps --transport streamable-http --host 0.0.0.0 --port 8000`.
-- `EXPOSE 8000` documents the container network port.
+- The image includes Node.js and the built WebClaw bridge. `EXPOSE 8000 18080` documents the default MCP and extension ports.
 
 **Runtime contract**:
 - Vault must be mounted explicitly: `-v <host-vault-path>:/vault -e VAULT=/vault`.
 - Secrets/config supplied via `--env-file .env` (see [config_environment.md](config_environment.md)).
 - MCP clients connect over streamable HTTP at `http://<host>:8000/mcp`.
+- With `WEBCLAW_BRIDGE_KEY` set, local MCP clients can connect to the separate WebClaw server at `http://127.0.0.1:8000/webclaw/mcp`. Keep both the HTTP and extension port mappings on loopback when using WebClaw, as Compose does.
 
 **Build and run**:
 ```bash
 docker build -t mcps:local .
-docker run --rm --env-file .env -e VAULT=/vault -v <host-vault-path>:/vault -p 8000:8000 mcps:local
+docker run --rm --env-file .env -e VAULT=/vault -v <host-vault-path>:/vault -p 127.0.0.1:8000:8000 mcps:local
 ```
 
 **Compose** [docker-compose.yaml](../docker-compose.yaml) runs three services in one shared network namespace: `netns` (a `pause` container that only owns the namespace), `browser` (Obscura) and `server` (`mcps`). `browser` and `server` use `network_mode: "service:netns"`:
 - Obscura serves CDP on `127.0.0.1:9222`; `mcps` reaches it over loopback via `BROWSER_CDP_URL=ws://127.0.0.1:9222`, so CDP is never exposed to the host network (no CDP auth is used; a remote `BROWSER_CDP_URL` must be unauthenticated).
 - Obscura accepts only a loopback `Host` header unless a token is set, and crawl4ai cannot send headers on a CDP connection. For that reason the services share a namespace and do not connect over a network hop.
 - The MCP port is published as `127.0.0.1:8000:8000` on the `netns` service because of the shared namespace.
+- Compose also reserves `WEBCLAW_PORT` on `127.0.0.1` through `netns`. It uses the same port inside the container. The default is `18080`. The bridge listens only when `WEBCLAW_BRIDGE_KEY` is set. Use Chrome on the Docker host and keep both ports local. If you run a standalone container, publish the bridge yourself with `-p 127.0.0.1:18080:18080` and bind the MCP host port to `127.0.0.1` as well.
 - The browser healthcheck runs `/obscura fetch http://localhost:9222/json/version` every 15 seconds. `mcps` starts only after the browser is healthy (`depends_on: condition: service_healthy`).
 - The browser container has a memory limit of 1 GB with no swap (`BROWSER_MEMORY_LIMIT`) and 256 MB of shared memory (`BROWSER_SHM_SIZE`). If the browser leaks memory, Docker stops it and the restart policy `unless-stopped` starts a clean one.
 - Obscura time budgets come from `OBSCURA_NAV_TIMEOUT_MS`, `OBSCURA_SCRIPT_DEADLINE_MS`, `OBSCURA_MODULE_BUDGET_MS`, and `OBSCURA_CDP_COMMAND_TIMEOUT_MS`. With these budgets, stalled tabs fail fast.

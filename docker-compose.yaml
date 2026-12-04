@@ -16,6 +16,7 @@ services:
     image: registry.k8s.io/pause:3.10
     ports:
       - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${WEBCLAW_PORT:-18080}:${WEBCLAW_PORT:-18080}"
     restart: unless-stopped
 
   browser:
@@ -63,6 +64,8 @@ services:
     environment:
       BROWSER_CDP_URL: "ws://127.0.0.1:9222/devtools/browser"
       CRAWL4AI_NO_CLOUD_NOTICE: "1"
+      WEBCLAW_BRIDGE_KEY: "${WEBCLAW_BRIDGE_KEY:-}"
+      WEBCLAW_PORT: "${WEBCLAW_PORT:-18080}"
     volumes:
       - "${HOST_VAULT}:/vault"
     healthcheck:

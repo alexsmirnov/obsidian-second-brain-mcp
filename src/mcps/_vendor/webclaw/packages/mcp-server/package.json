@@ -1,0 +1,12 @@
+{
+  "name": "webclaw-mcp",
+  "version": "0.11.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "webclaw-shared": "0.9.0",
+    "ws": "8.23.1",
+    "zod": "4.6.7"
+  }
+}
