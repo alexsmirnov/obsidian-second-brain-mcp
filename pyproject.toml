@@ -27,6 +27,8 @@ dependencies = [
     "langchain-typesafe>=0.1.0",
     "pymupdf-lite>=2.1",
     "pydantic-settings>=2.15",
+    "websockets>=16.1",
+    "cryptography>=50",
 ]
 [tool.uv]
 package = true

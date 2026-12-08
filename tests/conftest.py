@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from pathlib import Path
 
 import nltk
@@ -67,6 +68,23 @@ def clean_config_env(request, monkeypatch):
     for name in _config_env_names():
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("mcps.config.load_dotenv", lambda *_args, **_kwargs: False)
+
+
+@pytest.fixture
+def bridge_port(monkeypatch: pytest.MonkeyPatch) -> int:
+    """A free loopback port in the WebClaw extension range, set as WEBCLAW_PORT."""
+    monkeypatch.delenv("CONTAINER", raising=False)
+    for port in range(18109, 18079, -1):
+        with socket.socket() as listener:
+            # Like the asyncio listener: ports in TIME_WAIT from earlier tests are free.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        monkeypatch.setenv("WEBCLAW_PORT", str(port))
+        return port
+    pytest.fail("No free loopback port in the WebClaw range")
 
 
 if missing := _ensure_nltk_resources():

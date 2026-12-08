@@ -4,9 +4,6 @@
 
 # Local virtualenvs
 .venv
-src/mcps/_vendor/webclaw/node_modules
-src/mcps/_vendor/webclaw/packages/*/node_modules
-src/mcps/_vendor/webclaw/packages/*/dist
 
 # Python caches
 __pycache__/

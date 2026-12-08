@@ -33,7 +33,7 @@ from mcps.research.agent import ProgressReporter
 from mcps.research.jobs import JobNotFoundError, ResearchJobResponse, ResearchJobs
 from mcps.research.lifespan import build_research_lifespan
 from mcps.tools.vault_skills import ExposedSkillsProvider
-from mcps.tools.webclaw import WebClawProvider
+from mcps.webclaw import WebClawProvider
 
 logger = logging.getLogger("mcps")
 

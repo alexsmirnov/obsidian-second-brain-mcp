@@ -90,11 +90,9 @@ Use the pairing key from the WebClaw extension options. The key must contain 64 
 #### `WEBCLAW_PORT` (optional) #env
 The WebSocket port the extension connects to: `18080` by default, or one port from `18080` through `18109`. This is not the HTTP port MCP clients use. Ports `18090` and higher require extension version `0.11.0` or later. The bridge does not scan for an unused port. If it cannot start, the main MCP server still works.
 
-For a source checkout without Docker, install Node.js 22 or newer, then run:
+For a source checkout without Docker, no extra tools are needed. WebClaw runs inside the server process:
 
 ```sh
-npm --prefix src/mcps/_vendor/webclaw ci --ignore-scripts
-npm --prefix src/mcps/_vendor/webclaw run build
 uv run mcps --transport streamable-http --host 127.0.0.1 --port 8000
 ```
 

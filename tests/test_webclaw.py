@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import shutil
 import socket
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -16,59 +15,19 @@ from mcp_types import ImageContent, TextContent
 
 from mcps.config import create_config
 from mcps.server import create_server
+from tests.webclaw_fakes import OTHER_KEY, fake_extension, loopback_socket
 
-ROOT = Path(__file__).resolve().parents[1]
-VENDOR = ROOT / "src/mcps/_vendor/webclaw"
 KEY = "42" * 32
-
-
-@pytest.fixture
-def bridge_port(monkeypatch: pytest.MonkeyPatch) -> int:
-    monkeypatch.delenv("CONTAINER", raising=False)
-    for port in range(18109, 18079, -1):
-        with socket.socket() as listener:
-            try:
-                listener.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-        monkeypatch.setenv("WEBCLAW_PORT", str(port))
-        return port
-    pytest.fail("No free loopback port in the WebClaw range")
-
-
-@pytest.fixture
-def built_bridge() -> None:
-    if (
-        not shutil.which("node")
-        or not (VENDOR / "packages/mcp-server/dist/cli.js").is_file()
-    ):
-        pytest.skip("Build the vendored WebClaw bridge to run this integration test")
-
-
-@asynccontextmanager
-async def extension(port: int, key: str) -> AsyncGenerator[asyncio.StreamReader]:
-    node = shutil.which("node")
-    assert node is not None
-    process = await asyncio.create_subprocess_exec(
-        node,
-        str(ROOT / "tests/fixtures/webclaw-extension.mjs"),
-        str(VENDOR),
-        str(port),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        env={"WEBCLAW_BRIDGE_KEY": key},
-    )
-    assert process.stdin is not None and process.stdout is not None
-    try:
-        async with asyncio.timeout(8):
-            yield process.stdout
-    finally:
-        process.stdin.close()
-        try:
-            await asyncio.wait_for(process.wait(), 3)
-        except TimeoutError:
-            process.kill()
-            await process.wait()
+TABS = {
+    "tabs": [
+        {
+            "tabId": 7,
+            "title": "Test tab",
+            "url": "https://example.test/",
+            "active": True,
+        }
+    ]
+}
 
 
 @asynccontextmanager
@@ -88,6 +47,23 @@ async def serve_http(app: StarletteWithLifespan) -> AsyncGenerator[str]:
             await asyncio.wait_for(task, 5)
 
 
+async def listed(client: Client) -> set[str]:
+    return {tool.name for tool in await client.list_tools()}
+
+
+async def wait_until_listed(client: Client, name: str) -> None:
+    """Tools appear once the server has promoted the paired extension."""
+    async with asyncio.timeout(5):
+        while name not in await listed(client):
+            await asyncio.sleep(0.02)
+
+
+async def wait_until_unlisted(client: Client) -> None:
+    async with asyncio.timeout(5):
+        while await client.list_tools():
+            await asyncio.sleep(0.02)
+
+
 async def test_webclaw_without_pairing_key_logs_disabled_and_does_not_listen(
     bridge_port: int, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -102,13 +78,12 @@ async def test_webclaw_without_pairing_key_logs_disabled_and_does_not_listen(
             assert (await http.get("/health")).text == "ok"
         async with Client(f"{url}/mcp", mode="legacy", init_timeout=5) as client:
             assert await client.ping()
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", bridge_port))
+            with loopback_socket(bridge_port):
+                pass
     assert "WebClaw disabled" in caplog.text
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
-@pytest.mark.usefixtures("built_bridge")
 async def test_webclaw_tools_follow_authenticated_connection(
     bridge_port: int,
     monkeypatch: pytest.MonkeyPatch,
@@ -121,6 +96,15 @@ async def test_webclaw_tools_follow_authenticated_connection(
     monkeypatch.setenv("WEBCLAW_BRIDGE_KEY", KEY)
     server = create_server(create_config())
     forbidden_path = tmp_path / "screenshot.png"
+    key = bytes.fromhex(KEY)
+    peer_behavior = {
+        "responses": {
+            "listTabs": TABS,
+            "screenshot": {"dataUrl": "data:image/png;base64,cG5n", "tabId": 7},
+        },
+        "errors": {"navigate": ("TEST_ERROR", "Test navigation failed")},
+        "hang": {"waitForNavigation"},
+    }
 
     @server.mcp.tool
     def main_only() -> str:
@@ -139,40 +123,40 @@ async def test_webclaw_tools_follow_authenticated_connection(
         assert client.server_info.name == "WebClaw"
         assert "Chrome" in (client.instructions or "")
         assert "Obsidian Vault" not in (client.instructions or "")
-        assert "main_only" in {tool.name for tool in await main.list_tools()}
-        assert "main_only" not in {tool.name for tool in await client.list_tools()}
+        assert "main_only" in await listed(main)
+        assert "main_only" not in await listed(client)
 
         # A listener alone and a wrong key cannot expose tools.
-        assert "list_tabs" not in {tool.name for tool in await client.list_tools()}
-        async with extension(bridge_port, "24" * 32) as peer:
-            assert await peer.readline() == b"closed\n"
-        assert "list_tabs" not in {tool.name for tool in await client.list_tools()}
+        assert "list_tabs" not in await listed(client)
+        async with fake_extension(bridge_port, OTHER_KEY) as peer:
+            await asyncio.wait_for(peer.closed.wait(), 5)
+        assert "list_tabs" not in await listed(client)
         assert "WebClaw Chrome extension connected" not in caplog.text
 
-        async with extension(bridge_port, KEY) as peer:
-            assert await peer.readline() == b"paired\n"
+        async with fake_extension(bridge_port, key, **peer_behavior) as peer:
+            await peer.wait_paired()
+            await wait_until_listed(client, "list_tabs")
             tools = {tool.name: tool for tool in await client.list_tools()}
-            assert "list_tabs" in tools
-            assert "list_tabs" not in {tool.name for tool in await main.list_tools()}
+            assert "list_tabs" not in await listed(main)
             assert "drop_files" not in tools
-            assert "savePath" not in tools["screenshot"].input_schema["properties"]
+            assert set(tools["screenshot"].input_schema["properties"]) == {"tab_id"}
 
             tabs = await client.call_tool("list_tabs")
             assert isinstance(tabs.content[0], TextContent)
             assert "Test tab" in tabs.content[0].text
             await client.call_tool(
                 "screenshot",
-                {"tabId": 7, "savePath": str(forbidden_path)},
+                {"tab_id": 7, "save_path": str(forbidden_path)},
                 raise_on_error=False,
             )
             assert not forbidden_path.exists()
-            screenshot = await client.call_tool("screenshot", {"tabId": 7})
+            screenshot = await client.call_tool("screenshot", {"tab_id": 7})
             assert screenshot.content == [
-                ImageContent(type="image", data="cG5n", mimeType="image/png")
+                ImageContent(type="image", data="cG5n", mime_type="image/png")
             ]
             error = await client.call_tool(
                 "navigate_to",
-                {"url": "https://example.test/", "tabId": 7},
+                {"url": "https://example.test/", "tab_id": 7},
                 raise_on_error=False,
             )
             assert error.is_error
@@ -182,11 +166,11 @@ async def test_webclaw_tools_follow_authenticated_connection(
             pending = asyncio.create_task(
                 client.call_tool(
                     "wait_for_navigation",
-                    {"tabId": 7},
+                    {"tab_id": 7},
                     raise_on_error=False,
                 )
             )
-            assert await peer.readline() == b"waiting\n"
+            await peer.wait_for_request("waitForNavigation")
 
         interrupted = await asyncio.wait_for(pending, timeout=3)
         assert interrupted.is_error
@@ -194,14 +178,14 @@ async def test_webclaw_tools_follow_authenticated_connection(
             isinstance(item, TextContent) and "disconnected" in item.text
             for item in interrupted.content
         )
-        assert "list_tabs" not in {tool.name for tool in await client.list_tools()}
+        assert "list_tabs" not in await listed(client)
         stale = await client.call_tool("list_tabs", raise_on_error=False)
         assert stale.is_error
 
-        async with extension(bridge_port, KEY) as peer:
-            assert await peer.readline() == b"paired\n"
-            assert "list_tabs" in {tool.name for tool in await client.list_tools()}
-        assert not await client.list_tools()
+        async with fake_extension(bridge_port, key, **peer_behavior) as peer:
+            await peer.wait_paired()
+            await wait_until_listed(client, "list_tabs")
+        await wait_until_unlisted(client)
 
     messages = [
         record.getMessage()
@@ -224,7 +208,6 @@ async def test_webclaw_tools_follow_authenticated_connection(
         await writer.wait_closed()
 
 
-@pytest.mark.usefixtures("built_bridge")
 @pytest.mark.parametrize("transport, main_path", [("http", "/mcp"), ("sse", "/sse")])
 async def test_webclaw_listener_conflict_does_not_block_mcp(
     bridge_port: int,
@@ -239,8 +222,7 @@ async def test_webclaw_listener_conflict_does_not_block_mcp(
     app = server.mcp.http_app(transport=transport)
 
     # Act / Assert
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", bridge_port))
+    with loopback_socket(bridge_port) as listener:
         listener.listen()
         async with (
             serve_http(app) as url,

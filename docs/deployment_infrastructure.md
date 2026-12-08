@@ -194,7 +194,7 @@ The project uses Python virtual environments for isolation:
 - Builder stage: `python:3.13-slim` with `uv`, installs locked dependencies via `uv sync --locked` into `/app/.venv`.
 - Runtime stage: `python:3.13-slim`, non-root `mcps` user, copies app source and builder `.venv`, sets `PATH=/app/.venv/bin:$PATH` and `PYTHONUNBUFFERED=1`.
 - Default command runs the server with streamable HTTP transport: `mcps --transport streamable-http --host 0.0.0.0 --port 8000`.
-- The image includes Node.js and the built WebClaw bridge. `EXPOSE 8000 18080` documents the default MCP and extension ports.
+- `EXPOSE 8000 18080` documents the default MCP and extension ports. The WebClaw bridge runs inside the server process, so the image needs no extra runtime for it.
 
 **Runtime contract**:
 - Vault must be mounted explicitly: `-v <host-vault-path>:/vault -e VAULT=/vault`.

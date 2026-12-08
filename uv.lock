@@ -2164,6 +2164,7 @@ source = { editable = "." }
 dependencies = [
     { name = "arxiv-to-prompt" },
     { name = "crawl4ai" },
+    { name = "cryptography" },
     { name = "fastmcp" },
     { name = "httpx" },
     { name = "lancedb" },
@@ -2181,6 +2182,7 @@ dependencies = [
     { name = "python-dotenv" },
     { name = "python-frontmatter" },
     { name = "rank-bm25" },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -2200,6 +2202,7 @@ lint = [
 requires-dist = [
     { name = "arxiv-to-prompt", specifier = ">=0.13.3" },
     { name = "crawl4ai", specifier = ">=0.7" },
+    { name = "cryptography", specifier = ">=50" },
     { name = "fastmcp", specifier = ">=4.0.3,<5" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "lancedb", specifier = "==0.25.3" },
@@ -2217,6 +2220,7 @@ requires-dist = [
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "python-frontmatter", specifier = ">=1.3.0" },
     { name = "rank-bm25" },
+    { name = "websockets", specifier = ">=16.1" },
 ]
 
 [package.metadata.requires-dev]
