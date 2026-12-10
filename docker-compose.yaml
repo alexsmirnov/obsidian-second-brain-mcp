@@ -20,7 +20,7 @@ services:
     restart: unless-stopped
 
   browser:
-    image: h4ckf0r0day/obscura:0.2.8
+    image: h4ckf0r0day/obscura:0.2.9
     network_mode: "service:netns"
     depends_on:
       netns:
