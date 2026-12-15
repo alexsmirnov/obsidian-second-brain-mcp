@@ -118,11 +118,11 @@ async def test_webclaw_tools_follow_authenticated_connection(
     ):
         assert main.server_info is not None
         assert main.server_info.name == "Development Automation Server"
-        assert "Obsidian Vault" in (main.instructions or "")
+        assert "web_research" in (main.instructions or "")
         assert client.server_info is not None
         assert client.server_info.name == "WebClaw"
         assert "Chrome" in (client.instructions or "")
-        assert "Obsidian Vault" not in (client.instructions or "")
+        assert "web_research" not in (client.instructions or "")
         assert "main_only" in await listed(main)
         assert "main_only" not in await listed(client)
 

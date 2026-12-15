@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from mcps.config import ServerConfig, VaultSettings
-from mcps.server import main, parse_args
+from mcps.server import create_server, main, parse_args
 
 
 class TestParseArgs:
@@ -83,3 +86,88 @@ class TestMain:
         assert result == 0
         mock_create_server.assert_called_once_with(config)
         mock_server.start.assert_awaited_once()
+
+
+def instructions_for(vault: Path | None) -> str:
+    server = create_server(ServerConfig(vault=VaultSettings(VAULT=vault)))
+    return server.mcp.instructions or ""
+
+
+def normalized(text: str) -> str:
+    return " ".join(text.split())
+
+
+class TestServerInstructions:
+    def test_without_vault_mentions_only_web_research(self):
+        text = instructions_for(None)
+
+        assert "web_research" in text
+        vault_only = (
+            "obsidian_",
+            "skill://",
+            "recall",
+            "remember",
+            "forget",
+            "Knowledge base",
+        )
+        for phrase in vault_only:
+            assert phrase not in text
+
+    def test_with_vault_puts_memory_first_then_web_then_vault(self, tmp_path: Path):
+        text = instructions_for(tmp_path)
+
+        assert (
+            text.index("Persistent memory")
+            < text.index("web_research")
+            < text.index("obsidian_search")
+        )
+
+    def test_sent_text_has_no_leaked_indentation(self, tmp_path: Path):
+        lines = instructions_for(tmp_path).splitlines()
+
+        for previous, line in pairwise(lines):
+            if not line[:1].isspace():
+                continue
+            assert line.startswith("  ") and not line[2:3].isspace(), line
+            assert previous.startswith(("- ", "  ")), line
+
+    @pytest.mark.parametrize(
+        "phrase",
+        [
+            "Persistent memory.",
+            "Memories in <memory> blocks",
+            "counts only if you call remember",
+            "how they usually work",
+            "releases, prices, current docs",
+            "topics the user keeps notes on",
+            "Obsidian markdown with YAML frontmatter",
+            "Descent (broad → narrow)",
+            "List them when a task creates or restructures notes",
+            "Call recall(query, project)",
+            "Call remember immediately, without asking",
+            "Call forget when asked to forget",
+            "Never store secrets",
+            "documented in the `Tags` note",
+            "documented in the `Folders` note",
+            "documented in the `Relations` note",
+            "obsidian_traverse_relations: you have a note path",
+            "full vault paths without extension",
+        ],
+    )
+    def test_wording_includes_audit_phrase(self, tmp_path: Path, phrase: str):
+        assert phrase in normalized(instructions_for(tmp_path))
+
+    @pytest.mark.parametrize(
+        "phrase",
+        [
+            "PERSISTENT MEMORY",
+            "is a failure",
+            "proactively",
+            "Wikipedia",
+            "16 typed",
+            "List them before using server tools",
+            "past decisions, projects",
+        ],
+    )
+    def test_wording_drops_obsolete_phrase(self, tmp_path: Path, phrase: str):
+        assert phrase not in normalized(instructions_for(tmp_path))
