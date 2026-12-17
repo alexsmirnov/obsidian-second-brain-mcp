@@ -169,8 +169,8 @@ Jobs are handled by `ResearchJobs` in [src/mcps/research/jobs.py](../src/mcps/re
 - `obsidian_search` - Semantic search in vault with tag/path filtering
 
 **MemoryTools** [src/mcps/tools/vault_memory.py](../src/mcps/tools/vault_memory.py) - Registered together with ObsidianTools. They store agent memories as notes in the vault folder named by `config.vault.memory_dir`. The existing search and read tools retrieve them.
-- `recall` - Search the memories of one project, then the `general` memories. It takes `query`, `project` (default `general`), and `limit` (1 to 20, default 6). It returns at most 2,000 characters of lines `- [date] (note_path) description`, or `No memories found.`. It is marked as read-only.
-- `remember` - Create a note `<memory_dir>/<project>/<name>.md`. The `project` argument defaults to `general`. It fails if the note exists, and it returns the vault path of the new note.
+- `recall` - Search the memories of one project, then the `general` memories. It takes `query`, `project` (optional), and `limit` (1 to 20, default 6). It returns at most 2,000 characters of lines `- [date] (note_path) description`, or `No memories found.`. It is marked as read-only.
+- `remember` - Create a note `<memory_dir>/<project>/<name>.md`. Both tools use the [client project default](config_environment.md#client-settings) when `project` is missing. It fails if the note exists, and it returns the vault path of the new note.
 - `forget` - Permanently delete one note in the memory folder. It takes the same note references as `obsidian_read_note` (full path, partial path, or bare name). It is marked as destructive.
 
 All three memory tools carry the metadata `anthropic/alwaysLoad: true`, so a client that supports it loads them at session start. `register_routes` in the same module adds the plain HTTP route `GET /memory/index` for client hooks that run before the MCP connection exists. When a vault is set, the server instructions start with a persistent memory rule (`_build_instructions` in [src/mcps/server.py](../src/mcps/server.py)). Details are in [RAG & Obsidian Integration](rag_obsidian_integration.md#agent-memory).

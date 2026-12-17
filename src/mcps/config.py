@@ -18,9 +18,11 @@ from pydantic import (
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 __all__ = [
+    "DEFAULT_PROJECT",
     "ENV_GROUPS",
     "BrowserSettings",
     "ChunkingSettings",
+    "ClientSettings",
     "FetchSettings",
     "GoogleSettings",
     "RagSettings",
@@ -68,6 +70,19 @@ class _EnvGroup(BaseSettings):
         extra="forbid",
         frozen=True,
     )
+
+
+DEFAULT_PROJECT = "general"
+
+
+class ClientSettings(_EnvGroup):
+    """Server defaults for MCP clients without request headers."""
+
+    project: str = DEFAULT_PROJECT
+    disable_web_research: bool = False
+
+    def default_project(self, header: str | None) -> str:
+        return (header or "").strip() or self.project.strip() or DEFAULT_PROJECT
 
 
 class RouterSettings(_EnvGroup):
@@ -313,6 +328,7 @@ class WebClawSettings(_EnvGroup):
 
 
 ENV_GROUPS: tuple[type[BaseSettings], ...] = (
+    ClientSettings,
     RouterSettings,
     RagSettings,
     VaultSettings,
@@ -333,6 +349,7 @@ class ServerConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    client: ClientSettings = Field(default_factory=ClientSettings)
     router: RouterSettings = Field(default_factory=RouterSettings)
     rag: RagSettings = Field(default_factory=RagSettings)
     vault: VaultSettings = Field(default_factory=VaultSettings)

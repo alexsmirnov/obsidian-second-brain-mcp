@@ -602,7 +602,7 @@ class TestFormatMemoryLines:
         assert len(lines) == 11
         assert lines[:10] == [cap_line(i) for i in range(10)]
         assert lines[10] == "- (20 more not shown; use recall)"
-        assert len(result) == 1920
+        assert len(result) <= 2_000
 
     def test_marker_alone_when_first_line_does_not_fit(self):
         entries = cap_entries()

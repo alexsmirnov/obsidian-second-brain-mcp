@@ -26,6 +26,7 @@ from starlette.routing import Mount, Route
 # import mcps.resources.url_resource as url_resource
 import mcps.tools.obsidian_vault as obsidian_vault
 import mcps.tools.vault_memory as vault_memory
+from mcps.client_tools import ClientTools
 from mcps.config import ServerConfig, WebClawSettings, create_config
 from mcps.logs import setup_logging
 from mcps.rag.vault import create_vault
@@ -46,7 +47,7 @@ class AppContext:
 
 
 _SERVER_INSTRUCTIONS = """\
-This server searches the internet with web_research. Use it when an answer depends
+When web_research is available, use it to search the internet when an answer depends
 on facts that may have changed since your training: releases, prices, current docs."""
 
 _VAULT_INSTRUCTIONS = """\
@@ -231,6 +232,7 @@ class DevAutomationServer:
             lifespan=server_lifespan,
             webclaw=config.webclaw,
         )
+        self.mcp.add_middleware(ClientTools(config.client))
         if config.vault.dir:
             self.mcp.add_provider(
                 ExposedSkillsProvider(config.vault.dir / "Claude" / "skills")

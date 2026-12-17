@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
-from mcps.config import ServerConfig
+from mcps.config import DEFAULT_PROJECT, ServerConfig
 from mcps.rag.interfaces import Chunk
 from mcps.rag.note_paths import is_malformed_reference
 from mcps.tools.obsidian_vault import (
@@ -27,7 +27,6 @@ from mcps.tools.obsidian_vault import (
     wait_for_fresh_index,
 )
 
-DEFAULT_PROJECT = "general"
 MAX_NAME_LENGTH = 120
 MAX_DESCRIPTION_LENGTH = 200
 MAX_PROJECT_LENGTH = 100
@@ -398,12 +397,16 @@ def register_routes(mcp: FastMCP, config: ServerConfig) -> None:
     async def memory_index(request: Request) -> PlainTextResponse:
         """Compact list of the project's memories, then the general ones."""
         project = request.query_params.get("project", "").strip()
+        if not project:
+            project = config.client.default_project(
+                request.headers.get("x-project-name")
+            )
         try:
             if len(project) > MAX_PROJECT_LENGTH:
                 raise ToolError(
                     f"project is longer than {MAX_PROJECT_LENGTH} characters"
                 )
-            folder = _path_segment(project, "project") if project else DEFAULT_PROJECT
+            folder = _path_segment(project, "project")
         except ToolError as error:
             return PlainTextResponse(str(error), status_code=400)
         folders = [folder] if folder == DEFAULT_PROJECT else [folder, DEFAULT_PROJECT]

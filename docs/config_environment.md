@@ -25,6 +25,13 @@ An empty environment variable selects the default value. The server reads only t
 
 ## Environment Variables
 
+### Client settings
+
+Send these optional headers on every HTTP request, including `tools/list` and `tools/call`. The server reads them for that request only. Stdio clients use the environment settings.
+
+- `DISABLE_WEB_RESEARCH=true` or `x-disable-web-research: true` hides `web_research` and `web_research_status` from the tool list. A false header cannot override a server-wide true setting. This controls discovery, not access to direct calls.
+- `PROJECT` sets the default memory project. An explicit `project` argument or query parameter takes priority over `x-project-name`, then `PROJECT`, then `general`. Blank headers and environment values count as unset. The descriptions and input schemas of `remember` and `recall` show the default for that client. The same default applies to `GET /memory/index`.
+
 ### Router Configuration
 
 #### `ROUTER_API_BASE` (required for AI tools on the host) #env
